@@ -2,11 +2,10 @@
 
 Tuition class management system for the IS 4660 mini project. Four roles
 (admin, teacher, student, parent), one folder: **React + Vite** frontend and
-**Node + Express + SQLite** backend.
+**Node + Express + PostgreSQL** backend.
 
-> **Local use only.** This is the *baseline* app. Its security controls are
-> deliberately minimal so your group can implement them (see below). Do not
-> deploy it publicly or use real student data until the controls are done.
+> The free deployment option is suitable for a class demonstration only. Do not
+> use real student data or production workloads on free hosting.
 
 ## Features
 
@@ -57,12 +56,35 @@ Demo logins (created by `npm run seed`):
 `npm run seed` wipes the database each time. A pending teacher
 (fernando@tuitionhub.lk) is included to demo the approval workflow.
 
+## Free deployment
+
+The included `render.yaml` deploys the Node/Express app as a free Render web
+service. Render does not provide the database in this blueprint, so create a
+free PostgreSQL database at Neon (or another PostgreSQL provider) and copy its
+connection string into Render's `DATABASE_URL` environment variable.
+
+1. Create a free PostgreSQL project at [Neon](https://neon.tech/).
+2. In Render, choose **New → Blueprint** and select this GitHub repository.
+3. Confirm the service plan is **Free**.
+4. Set `DATABASE_URL` to Neon's pooled PostgreSQL connection string.
+5. Deploy, then run the seed command once from a local machine using the same
+   `DATABASE_URL` if demo data is needed:
+
+   ```bash
+   npm run seed
+   ```
+
+Free Render services sleep after inactivity and the first request can be slow.
+The free service has ephemeral local storage, so uploaded lecture files can be
+lost when the service restarts or redeploys. PostgreSQL records remain in Neon.
+For persistent uploads, use object storage or a paid persistent disk.
+
 ## Project layout
 
 ```
 server/src/
   index.js            Express app, route mounting, static client
-  config.js, db.js    Settings and SQLite schema
+  config.js, db.js    Settings and PostgreSQL schema
   seed.js             Demo data
   routes/             auth, admin, teacher, portal (student/parent)
   middleware/         auth + the control seams below
@@ -115,6 +137,7 @@ before and passing after* in the viva (e.g. a student opening
 
 ## Handy facts
 
-- Database: PostgreSQL, configured with `DATABASE_URL`. Uploads: `server/uploads/`.
+- Database: PostgreSQL, configured with `DATABASE_URL`. Uploads: local filesystem
+  storage; use object storage for persistent production deployment.
 - Config via environment: `PORT`, `DATABASE_URL`, `JWT_SECRET`.
 - Fees are generated per month for every enrolment, then marked paid by the admin (cash or online); each payment gets a receipt number.
