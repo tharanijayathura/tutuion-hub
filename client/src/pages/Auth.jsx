@@ -6,6 +6,7 @@ export default function Auth({ onLogin }) {
   const [form, setForm] = useState({ name: '', email: '', password: '', role: 'student', phone: '', nic: '' });
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
 
   async function submit(e) {
@@ -52,7 +53,21 @@ export default function Auth({ onLogin }) {
           </>
         )}
         <label>Email<input type="email" value={form.email} onChange={set('email')} required /></label>
-        <label>Password<input type="password" value={form.password} onChange={set('password')} required /></label>
+        <label>
+          Password
+          <span className="password-field">
+            <input type={showPassword ? 'text' : 'password'} value={form.password} onChange={set('password')} required />
+            <button
+              type="button"
+              className="password-toggle"
+              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              aria-pressed={showPassword}
+              onClick={() => setShowPassword(!showPassword)}
+            >
+              {showPassword ? '🙈' : '👁'}
+            </button>
+          </span>
+        </label>
 
         {error && <div className="alert error">{error}</div>}
         {notice && <div className="alert ok">{notice}</div>}
