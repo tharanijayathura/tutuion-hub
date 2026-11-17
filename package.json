@@ -9,6 +9,7 @@
     "build": "npm run build -w client",
     "start": "npm run build && npm run start -w server",
     "seed": "npm run seed -w server",
+    "demo:data": "npm run demo:data -w server",
     "test": "node --test"
   },
   "devDependencies": {
