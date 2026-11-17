@@ -1,0 +1,20 @@
+{
+  "name": "tuition-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TuitionHub - tuition class management system (IS 4660 mini project baseline)",
+  "workspaces": ["server", "client"],
+  "scripts": {
+    "dev": "concurrently -n server,client -c blue,green \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w client",
+    "start": "npm run build && npm run start -w server",
+    "seed": "npm run seed -w server",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
