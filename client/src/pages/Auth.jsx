@@ -1,8 +1,20 @@
 import { useState } from 'react';
 import { api } from '../api.js';
+import tuitionImage from '../images/1.png';
+
+function EyeIcon({ hidden }) {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+      <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="2" />
+      {hidden && <path d="M4 4l16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />}
+    </svg>
+  );
+}
 
 export default function Auth({ onLogin }) {
   const [mode, setMode] = useState('login');
+  const [view, setView] = useState('landing');
   const [form, setForm] = useState({ name: '', email: '', password: '', role: 'student', phone: '', nic: '' });
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -31,8 +43,43 @@ export default function Auth({ onLogin }) {
     }
   }
 
+  if (view === 'landing') {
+    return (
+      <main className="landing">
+        <section className="landing-content">
+          <span className="landing-kicker">Tuition management platform</span>
+          <h1>Everything for a better learning experience.</h1>
+          <p>
+            Manage classes, attendance, assessments, study materials, fee records,
+            students and parents from one organised platform.
+          </p>
+          <div className="landing-actions">
+            <button className="btn" type="button" onClick={() => { setMode('login'); setView('auth'); }}>
+              Sign in
+            </button>
+            <button className="btn ghost" type="button" onClick={() => { setMode('register'); setView('auth'); }}>
+              Create account
+            </button>
+          </div>
+          <div className="landing-features" aria-label="Platform features">
+            <span>Attendance</span>
+            <span>Marks</span>
+            <span>Materials</span>
+            <span>Fees</span>
+          </div>
+        </section>
+        <aside className="landing-image">
+          <img src={tuitionImage} alt="Books, graduation cap and study supplies" />
+        </aside>
+      </main>
+    );
+  }
+
   return (
     <div className="auth-wrap">
+      <button className="auth-back" type="button" onClick={() => setView('landing')}>
+        Back to overview
+      </button>
       <form className="card auth" onSubmit={submit}>
         <h1>TuitionHub</h1>
         <p className="muted">Tuition class management</p>
@@ -64,7 +111,7 @@ export default function Auth({ onLogin }) {
               aria-pressed={showPassword}
               onClick={() => setShowPassword(!showPassword)}
             >
-              {showPassword ? '🙈' : '👁'}
+              <EyeIcon hidden={showPassword} />
             </button>
           </span>
         </label>

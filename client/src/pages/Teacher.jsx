@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react';
 import { api, useApi } from '../api.js';
 
+function CloseIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+      <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export default function Teacher() {
   const classes = useApi('/teacher/classes');
   const [selected, setSelected] = useState(null);
@@ -197,7 +205,7 @@ function Materials({ cls }) {
           <form className="dialog" onSubmit={saveEdit} role="dialog" aria-modal="true" aria-labelledby="edit-material-title">
             <div className="row between">
               <h2 id="edit-material-title">Edit material</h2>
-              <button type="button" className="dialog-close" onClick={() => setEditing(null)} aria-label="Close dialog">×</button>
+              <button type="button" className="dialog-close" onClick={() => setEditing(null)} aria-label="Close dialog"><CloseIcon /></button>
             </div>
             <p className="muted">{editing.original_name}</p>
             <label className="dialog-label">
@@ -216,7 +224,7 @@ function Materials({ cls }) {
           <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="remove-material-title">
             <div className="row between">
               <h2 id="remove-material-title">Remove material?</h2>
-              <button type="button" className="dialog-close" onClick={() => setRemoving(null)} aria-label="Close dialog">×</button>
+              <button type="button" className="dialog-close" onClick={() => setRemoving(null)} aria-label="Close dialog"><CloseIcon /></button>
             </div>
             <p>“{removing.title}” will be removed for enrolled students and the uploaded file will be deleted.</p>
             <div className="row dialog-actions">
@@ -321,7 +329,7 @@ function Marks({ cls }) {
           <form className="dialog" onSubmit={saveEdit} role="dialog" aria-modal="true" aria-labelledby="edit-mark-title">
             <div className="row between">
               <h2 id="edit-mark-title">Edit mark</h2>
-              <button type="button" className="dialog-close" onClick={() => setEditing(null)} aria-label="Close dialog">×</button>
+              <button type="button" className="dialog-close" onClick={() => setEditing(null)} aria-label="Close dialog"><CloseIcon /></button>
             </div>
             <p className="muted">{editing.student_name} · {editing.assessment}</p>
             <label className="dialog-label">
