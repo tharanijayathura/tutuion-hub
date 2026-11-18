@@ -1,11 +1,3 @@
-// =====================================================================
-// CONTROL SEAM - MEMBER 6: Rate limiting & abuse protection
-// ---------------------------------------------------------------------
-// BASELINE: no limiting. Used on /register, /login and upload routes.
-// TODO(Member 6): per-IP / per-user request limits (sliding window),
-// 429 responses with Retry-After, stricter limits for login/register.
-// =====================================================================
-
 const windows = new Map();
 const limits = {
   login: { max: 10, windowMs: 15 * 60 * 1000 },

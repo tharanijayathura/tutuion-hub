@@ -1,19 +1,3 @@
-// =====================================================================
-// CONTROL SEAM - MEMBER 5: Data protection
-// ---------------------------------------------------------------------
-// protect() is applied before sensitive fields (phone, NIC) are stored;
-// reveal() is applied when they are read back for authorised users.
-//
-// BASELINE: identity functions - values are stored in plain text.
-//
-// TODO(Member 5):
-//   - AES-256-GCM encryption of phone and NIC with a key from env
-//   - key management (never hard-coded), key rotation plan
-//   - mask NIC in API responses unless the viewer needs the full value
-//   - HTTPS only, secure cookie flag, security headers (helmet/CSP),
-//     remove the dev JWT secret fallback in config.js
-// =====================================================================
-
 import crypto from 'crypto';
 
 const key = crypto.createHash('sha256')

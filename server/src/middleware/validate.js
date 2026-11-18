@@ -1,18 +1,3 @@
-// =====================================================================
-// CONTROL SEAM - MEMBER 4: Input validation & injection defence
-// ---------------------------------------------------------------------
-// BASELINE: all SQL uses parameterised queries, strings are trimmed,
-// and a few routes check required fields. There is NO schema
-// validation, length limits, format checks, or output encoding.
-//
-// TODO(Member 4):
-//   - schema validation per route (e.g. zod/joi): types, lengths,
-//     email/phone/NIC formats, date and month formats, enums
-//   - reject unknown fields
-//   - sanitise free text that is rendered later (titles, names)
-//   - safe error messages (no stack traces / SQL details)
-// =====================================================================
-
 export const clean = (value) =>
   typeof value === 'string' ? value.trim() : value;
 

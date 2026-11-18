@@ -4,22 +4,6 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import { config } from '../config.js';
 
-// =====================================================================
-// CONTROL SEAM - MEMBER 3: Secure file upload & download
-// ---------------------------------------------------------------------
-// BASELINE: any file type is accepted up to 25 MB and stored on disk
-// under a random name. Downloads send the file as-is.
-//
-// TODO(Member 3):
-//   - allow-list extensions AND check real content type (magic bytes)
-//   - lower size limit, limit files per request
-//   - reject executables / scripts / double extensions
-//   - malware scan hook (e.g. ClamAV) before the file is made available
-//   - force Content-Disposition: attachment and X-Content-Type-Options
-//   - files stored outside the web root (already true) with no
-//     original name on disk (already true)
-// =====================================================================
-
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, config.uploadDir),
   filename: (req, file, cb) =>

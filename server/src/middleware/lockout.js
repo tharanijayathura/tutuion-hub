@@ -1,11 +1,3 @@
-// =====================================================================
-// CONTROL SEAM - MEMBER 1: Account lockout
-// ---------------------------------------------------------------------
-// BASELINE: no-ops. Login can be brute-forced.
-// TODO(Member 1): track failures per email (and IP), lock for a period
-// after repeated failures, reset on success, and audit lock events.
-// =====================================================================
-
 const attempts = new Map();
 const MAX_FAILURES = 5;
 const LOCK_MS = 15 * 60 * 1000;

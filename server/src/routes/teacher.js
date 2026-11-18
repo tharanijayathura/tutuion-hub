@@ -13,7 +13,7 @@ import { config } from '../config.js';
 const r = Router();
 r.use(authenticate, requireRole('teacher', 'admin'));
 
-// Loads the class and runs the ownership check (Member 2 seam).
+// Loads the class and verifies that the current user can access it.
 async function loadClass(req, res) {
   const cls = await db.prepare('SELECT * FROM classes WHERE id = ?').get(Number(req.params.id));
   if (!cls) {

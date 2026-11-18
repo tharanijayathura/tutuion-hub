@@ -1,6 +1,6 @@
 # TuitionHub
 
-Tuition class management system for the IS 4660 mini project. Four roles
+Tuition class management system. Four roles
 (admin, teacher, student, parent), one folder: **React + Vite** frontend and
 **Node + Express + PostgreSQL** backend.
 
@@ -87,53 +87,20 @@ server/src/
   config.js, db.js    Settings and PostgreSQL schema
   seed.js             Demo data
   routes/             auth, admin, teacher, portal (student/parent)
-  middleware/         auth + the control seams below
+  middleware/         authentication, validation and security middleware
   utils/fieldCrypto.js
 client/src/
   App.jsx, api.js     App shell, fetch wrapper
   pages/              Auth, Admin, Teacher, Portal
 ```
 
-## What is already in place (baseline)
+## Security
 
-- Passwords hashed with bcrypt; JWT in an httpOnly cookie
-- Route-level role guards (`requireRole`) on every route group
-- Parameterised SQL everywhere (no string-built queries)
-- Teacher accounts need admin approval; admins cannot self-register
-- Basic audit log rows for logins, registrations, fees, marks, uploads
-
-## Security controls to implement (one per member)
-
-Each control has a **seam**: a file with a `TODO(Member N)` header describing
-exactly what to build. Assign names in the table.
-
-| # | Member | Control | Files to change | Baseline weakness | Misuse case ideas |
-|---|---|---|---|---|---|
-| 1 | _name_ | Authentication hardening | `middleware/passwordPolicy.js`, `middleware/lockout.js`, `routes/auth.js` | 6-char passwords, no lockout, no MFA, 8h token | Credential stuffing, brute force, stolen token reuse |
-| 2 | _name_ | Role-based access & ownership checks | `middleware/access.js` | `canAccessClass`, `canViewStudent`, `canEditMark` return `true` for everyone | Student views another student's marks; teacher edits another teacher's class; parent opens unlinked child |
-| 3 | _name_ | Secure file upload & download | `middleware/upload.js`, `routes/portal.js` (download) | Any file type up to 25 MB accepted | Upload of script/executable; oversized upload; download of another class's file |
-| 4 | _name_ | Input validation & injection defence | `middleware/validate.js`, all routes | Only trimming and required-field checks | Oversized/odd input, script in titles/names (stored XSS), malformed dates and enums |
-| 5 | _name_ | Data protection & secure configuration | `utils/fieldCrypto.js`, `config.js`, `index.js` | Phone/NIC stored in plain text; dev JWT secret fallback; cookie not `secure`; no security headers | Database file theft, token forgery with the default secret, sniffing over HTTP |
-| 6 | _name_ | Audit logging & rate limiting | `middleware/audit.js`, `middleware/rateLimit.js` | No rate limits; log is editable; denied access not logged | Login flooding, registration spam, teacher silently changing marks, log tampering |
-
-Quick wins for the demo: **#2** and **#4** are the easiest to *show failing
-before and passing after* in the viva (e.g. a student opening
-`/api/portal/students/6/dashboard` while logged in as a different student).
-
-## Assignment checklist
-
-- [ ] Risk assessment + one security policy (26-Nov-2026)
-- [ ] Misuse case diagrams + threat models (03-Dec-2026)
-- [ ] SonarQube in the pipeline; ZAP scan; action plan for findings (17-Dec-2026)
-- [ ] 5-minute presentation + 15-minute viva (31-Dec-2026)
-
-## SonarQube and ZAP notes
-
-- Scan a **local** copy (`npm start`, target `http://localhost:4000`), never a public site.
-- For ZAP, log in once and use an authenticated context so it reaches the
-  admin, teacher and portal APIs. Run it again after each member's control lands.
-- `npm audit` currently reports two dependency advisories; list them in your
-  action plan as dependency findings.
+- Passwords are hashed with bcrypt and sessions use JWTs in httpOnly cookies.
+- Route-level role guards protect each route group.
+- Parameterised SQL is used throughout the server.
+- Teacher accounts require administrator approval.
+- Audit records are created for important account and management actions.
 
 ## Handy facts
 
