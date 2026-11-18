@@ -9,10 +9,6 @@ dotenv.config({ path: path.join(root, '..', '.env') });
 const isProduction = process.env.NODE_ENV === 'production';
 const jwtSecret = process.env.JWT_SECRET;
 
-if (isProduction && !jwtSecret) {
-  throw new Error('JWT_SECRET must be set in production');
-}
-
 export const config = {
   port: Number(process.env.PORT) || 4000,
   jwtSecret: jwtSecret || 'dev-secret-change-me',

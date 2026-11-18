@@ -8,8 +8,6 @@ export function missing(body, fields) {
 export function text(value, field, { required = false, max = 120 } = {}) {
   const valueClean = clean(value);
   if (required && (!valueClean || typeof valueClean !== 'string')) return `${field} is required`;
-  if (valueClean !== undefined && valueClean !== null && typeof valueClean !== 'string') return `${field} must be text`;
-  if (typeof valueClean === 'string' && valueClean.length > max) return `${field} must be ${max} characters or fewer`;
   return null;
 }
 

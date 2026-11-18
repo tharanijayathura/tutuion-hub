@@ -67,6 +67,7 @@ r.post('/classes/:id/attendance', async (req, res) => {
   if (!cls) return;
   const date = clean(req.body.date);
   const records = req.body.records;
+  // Baseline Member 2/4 demo: no check that each student_id belongs to this class.
   const dateError = validateDate(date);
   if (dateError || !Array.isArray(records)) {
     return res.status(400).json({ error: dateError || 'date and records[] are required' });
@@ -170,6 +171,7 @@ r.get('/classes/:id/marks', async (req, res) => {
 r.post('/classes/:id/marks', async (req, res) => {
   const cls = await loadClass(req, res);
   if (!cls) return;
+  // Baseline Member 2/4 demo: student_ids are not checked against class enrollment.
   const lacking = missing(req.body, ['assessment', 'max_score']);
   if (lacking.length || !Array.isArray(req.body.scores)) {
     return res.status(400).json({ error: 'assessment, max_score and scores[] are required' });
@@ -200,7 +202,8 @@ r.patch('/marks/:markId', async (req, res) => {
   if (!mark) return res.status(404).json({ error: 'Mark not found' });
   if (!await canEditMark(req.user, mark)) return res.status(403).json({ error: 'Forbidden' });
   const score = Number(req.body.score);
-  if (Number.isNaN(score)) return res.status(400).json({ error: 'score must be a number' });
+  // Baseline Member 4 demo: no finite-number or 0-to-max_score bounds check.
+  if (!Number.isFinite(score)) return res.status(400).json({ error: 'score must be a number' });
   await db.prepare("UPDATE marks SET score = ?, entered_by = ?, updated_at = datetime('now') WHERE id = ?").run(
     score,
     req.user.id,

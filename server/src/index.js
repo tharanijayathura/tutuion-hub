@@ -11,7 +11,8 @@ import portalRoutes from './routes/portal.js';
 import { rateLimit } from './middleware/rateLimit.js';
 
 const app = express();
-app.set('trust proxy', process.env.NODE_ENV === 'production');
+// Deliberately trusts forwarded IPs for the baseline deployment.
+app.set('trust proxy', true);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.set({
