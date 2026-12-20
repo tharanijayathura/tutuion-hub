@@ -156,4 +156,19 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS entry_hash TEXT;
+DO $$
+BEGIN
+  ALTER TABLE classes ADD CONSTRAINT classes_monthly_fee_nonneg CHECK (monthly_fee >= 0);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER TABLE fees ADD CONSTRAINT fees_amount_nonneg CHECK (amount >= 0);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER TABLE marks ADD CONSTRAINT marks_score_bounds CHECK (max_score >= 1 AND max_score <= 10000 AND score >= 0 AND score <= max_score);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 `);
