@@ -4,7 +4,12 @@ import path from 'path';
 import { db } from '../db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { audit } from '../middleware/audit.js';
-import { canAccessClass, canEditMark } from '../middleware/access.js';
+import {
+  canAccessClass,
+  canEditMark,
+  findUnenrolledStudents,
+  logAccessDenied,
+} from '../middleware/access.js';
 import { upload, validateUploadedFile } from '../middleware/upload.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { clean, date as validateDate, missing, text } from '../middleware/validate.js';
@@ -21,6 +26,7 @@ async function loadClass(req, res) {
     return null;
   }
   if (!await canAccessClass(req.user, cls.id)) {
+    await logAccessDenied(req, 'class', { classId: cls.id });
     res.status(403).json({ error: 'Forbidden' });
     return null;
   }
@@ -67,10 +73,17 @@ r.post('/classes/:id/attendance', async (req, res) => {
   if (!cls) return;
   const date = clean(req.body.date);
   const records = req.body.records;
-  // Baseline Member 2/4 demo: no check that each student_id belongs to this class.
   const dateError = validateDate(date);
-  if (dateError || !Array.isArray(records)) {
+  if (dateError || !Array.isArray(records) || records.length === 0) {
     return res.status(400).json({ error: dateError || 'date and records[] are required' });
+  }
+  const unenrolled = await findUnenrolledStudents(
+    cls.id,
+    records.map((rec) => rec?.student_id)
+  );
+  if (unenrolled.length > 0) {
+    await logAccessDenied(req, 'class.attendance', { classId: cls.id, unenrolled });
+    return res.status(403).json({ error: 'All students in attendance batch must be enrolled in this class' });
   }
   const transaction = db.transaction(async (client) => {
     const upsert = client.prepare(
@@ -127,7 +140,10 @@ r.post('/classes/:id/materials', rateLimit('upload'), upload.single('file'), asy
 r.patch('/materials/:materialId', async (req, res) => {
   const material = await db.prepare('SELECT * FROM materials WHERE id = ?').get(Number(req.params.materialId));
   if (!material) return res.status(404).json({ error: 'Material not found' });
-  if (!await canAccessClass(req.user, material.class_id)) return res.status(403).json({ error: 'Forbidden' });
+  if (!await canAccessClass(req.user, material.class_id)) {
+    await logAccessDenied(req, 'material.edit', { materialId: material.id, classId: material.class_id });
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const title = clean(req.body.title);
   const titleError = text(title, 'Title', { required: true, max: 150 });
   if (titleError) return res.status(400).json({ error: titleError });
@@ -139,7 +155,10 @@ r.patch('/materials/:materialId', async (req, res) => {
 r.delete('/materials/:materialId', async (req, res) => {
   const material = await db.prepare('SELECT * FROM materials WHERE id = ?').get(Number(req.params.materialId));
   if (!material) return res.status(404).json({ error: 'Material not found' });
-  if (!await canAccessClass(req.user, material.class_id)) return res.status(403).json({ error: 'Forbidden' });
+  if (!await canAccessClass(req.user, material.class_id)) {
+    await logAccessDenied(req, 'material.edit', { materialId: material.id, classId: material.class_id });
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   await db.prepare('DELETE FROM materials WHERE id = ?').run(material.id);
   const filePath = path.resolve(config.uploadDir, material.stored_name);
   if (filePath.startsWith(path.resolve(config.uploadDir) + path.sep)) {
@@ -171,10 +190,17 @@ r.get('/classes/:id/marks', async (req, res) => {
 r.post('/classes/:id/marks', async (req, res) => {
   const cls = await loadClass(req, res);
   if (!cls) return;
-  // Baseline Member 2/4 demo: student_ids are not checked against class enrollment.
   const lacking = missing(req.body, ['assessment', 'max_score']);
-  if (lacking.length || !Array.isArray(req.body.scores)) {
+  if (lacking.length || !Array.isArray(req.body.scores) || req.body.scores.length === 0) {
     return res.status(400).json({ error: 'assessment, max_score and scores[] are required' });
+  }
+  const unenrolled = await findUnenrolledStudents(
+    cls.id,
+    req.body.scores.map((s) => s?.student_id)
+  );
+  if (unenrolled.length > 0) {
+    await logAccessDenied(req, 'class.marks', { classId: cls.id, unenrolled });
+    return res.status(403).json({ error: 'All students in marks batch must be enrolled in this class' });
   }
   const assessment = clean(req.body.assessment);
   const assessmentError = text(assessment, 'Assessment', { required: true, max: 100 });
@@ -200,7 +226,10 @@ r.post('/classes/:id/marks', async (req, res) => {
 r.patch('/marks/:markId', async (req, res) => {
   const mark = await db.prepare('SELECT * FROM marks WHERE id = ?').get(Number(req.params.markId));
   if (!mark) return res.status(404).json({ error: 'Mark not found' });
-  if (!await canEditMark(req.user, mark)) return res.status(403).json({ error: 'Forbidden' });
+  if (!await canEditMark(req.user, mark)) {
+    await logAccessDenied(req, 'mark.edit', { markId: mark.id, classId: mark.class_id });
+    return res.status(403).json({ error: 'Forbidden' });
+  }
   const score = Number(req.body.score);
   // Baseline Member 4 demo: no finite-number or 0-to-max_score bounds check.
   if (!Number.isFinite(score)) return res.status(400).json({ error: 'score must be a number' });
