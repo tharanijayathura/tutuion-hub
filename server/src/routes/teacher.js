@@ -10,7 +10,7 @@ import {
   findUnenrolledStudents,
   logAccessDenied,
 } from '../middleware/access.js';
-import { upload, validateUploadedFile } from '../middleware/upload.js';
+import { removeUploadedFile, upload, validateUploadedFile } from '../middleware/upload.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { clean, date as validateDate, missing, text } from '../middleware/validate.js';
 import { config } from '../config.js';
@@ -117,24 +117,43 @@ r.get('/classes/:id/materials', async (req, res) => {
   );
 });
 
-r.post('/classes/:id/materials', rateLimit('upload'), upload.single('file'), async (req, res) => {
+// Policy 3.3 (R03): authorize class access BEFORE writing uploaded file to storage.
+async function authorizeClassBeforeUpload(req, res, next) {
   const cls = await loadClass(req, res);
   if (!cls) return;
+  req.targetClass = cls;
+  return next();
+}
+
+r.post('/classes/:id/materials', rateLimit('upload'), authorizeClassBeforeUpload, upload.single('file'), async (req, res) => {
+  const cls = req.targetClass;
   if (!req.file) return res.status(400).json({ error: 'file is required' });
+  let verifiedMime;
   try {
-    await validateUploadedFile(req.file);
+    verifiedMime = await validateUploadedFile(req.file);
   } catch (error) {
+    await removeUploadedFile(req.file.path);
     return res.status(400).json({ error: error.message });
   }
-  const title = clean(req.body.title) || req.file.originalname;
-  const info = await db
-    .prepare(
-      `INSERT INTO materials (class_id, title, stored_name, original_name, mime, uploaded_by)
-       VALUES (?, ?, ?, ?, ?, ?) RETURNING id`
-    )
-    .run(cls.id, title, req.file.filename, req.file.originalname, req.file.mimetype, req.user.id);
-  await audit(req, 'teacher.material_upload', { classId: cls.id, materialId: info.lastInsertRowid, name: req.file.originalname });
-  res.status(201).json({ id: info.lastInsertRowid });
+  const title = clean(req.body.title) || path.basename(req.file.originalname);
+  try {
+    const info = await db
+      .prepare(
+        `INSERT INTO materials (class_id, title, stored_name, original_name, mime, uploaded_by)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id`
+      )
+      .run(cls.id, title, req.file.filename, path.basename(req.file.originalname), verifiedMime, req.user.id);
+    await audit(req, 'teacher.material_upload', {
+      classId: cls.id,
+      materialId: info.lastInsertRowid,
+      name: path.basename(req.file.originalname),
+      mime: verifiedMime,
+    });
+    return res.status(201).json({ id: info.lastInsertRowid, mime: verifiedMime });
+  } catch (error) {
+    await removeUploadedFile(req.file.path);
+    return res.status(500).json({ error: 'Failed to store material metadata' });
+  }
 });
 
 r.patch('/materials/:materialId', async (req, res) => {
