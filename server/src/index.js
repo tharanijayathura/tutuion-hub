@@ -9,10 +9,25 @@ import adminRoutes from './routes/admin.js';
 import teacherRoutes from './routes/teacher.js';
 import portalRoutes from './routes/portal.js';
 import { rateLimit } from './middleware/rateLimit.js';
+import { validateEncryptionConfig } from './utils/fieldCrypto.js';
+
+validateEncryptionConfig();
 
 const app = express();
-// Deliberately trusts forwarded IPs for the baseline deployment.
-app.set('trust proxy', true);
+
+// Policy 3.6 (R06): configure trusted proxies to match actual deployment.
+// Untrusted X-Forwarded-For headers must not determine client IP in local/direct setups.
+function resolveTrustProxy() {
+  const raw = process.env.TRUST_PROXY;
+  if (raw === undefined || raw === '') {
+    return process.env.NODE_ENV === 'production' ? 1 : false;
+  }
+  if (raw === 'false' || raw === '0') return false;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return raw;
+}
+
+app.set('trust proxy', resolveTrustProxy());
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.set({
@@ -48,6 +63,8 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: status === 500 ? 'Server error' : err.message });
 });
 
-app.listen(config.port, () => {
+const server = app.listen(config.port, () => {
   console.log(`TuitionHub API running on http://localhost:${config.port}`);
 });
+server.requestTimeout = 30_000;
+server.headersTimeout = 15_000;
