@@ -1,5 +1,8 @@
 import bcrypt from 'bcryptjs';
 import { db, pool } from './db.js';
+import { protect, validateEncryptionConfig } from './utils/fieldCrypto.js';
+
+validateEncryptionConfig();
 
 const tables = ['audit_log', 'marks', 'materials', 'fees', 'attendance', 'parent_links', 'enrollments', 'classes', 'users'];
 for (const table of tables) await db.prepare(`TRUNCATE ${table} RESTART IDENTITY CASCADE`).run();
@@ -8,7 +11,7 @@ const addUser = db.prepare(
   'INSERT INTO users (name, email, password_hash, role, status, phone, nic) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id'
 );
 const mk = async (name, email, pw, role, status = 'active', phone = null, nic = null) =>
-  Number((await addUser.run(name, email, bcrypt.hashSync(pw, 10), role, status, phone, nic)).lastInsertRowid);
+  Number((await addUser.run(name, email, bcrypt.hashSync(pw, 12), role, status, protect(phone), protect(nic))).lastInsertRowid);
 
 const admin = await mk('Institute Admin', 'admin@tuitionhub.lk', 'Admin@123', 'admin', 'active', '0112345678');
 const t1 = await mk('Mr. Perera', 'perera@tuitionhub.lk', 'Teacher@123', 'teacher', 'active', '0771112222', '197612345678');

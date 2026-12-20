@@ -2,8 +2,15 @@ import { Router } from 'express';
 import { db } from '../db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { audit } from '../middleware/audit.js';
-import { clean, missing, month as validateMonth } from '../middleware/validate.js';
-import { reveal } from '../utils/fieldCrypto.js';
+import {
+  clean,
+  missing,
+  month as validateMonth,
+  nonNegativeFee,
+  parseStrictNumber,
+  text,
+} from '../middleware/validate.js';
+import { maskSensitive, reveal } from '../utils/fieldCrypto.js';
 
 const r = Router();
 r.use(authenticate, requireRole('admin'));
@@ -25,7 +32,21 @@ r.get('/users', async (req, res) => {
   const rows = await db
     .prepare('SELECT id, name, email, role, status, phone, nic, created_at FROM users ORDER BY id')
     .all();
-  res.json(rows.map((u) => ({ ...u, phone: reveal(u.phone), nic: reveal(u.nic) })));
+  const fullReveal = req.query.reveal === 'true';
+  if (fullReveal) {
+    await audit(req, 'admin.pii_reveal', { count: rows.length });
+  }
+  res.json(
+    rows.map((u) => {
+      const phone = u.phone ? reveal(u.phone) : null;
+      const nic = u.nic ? reveal(u.nic) : null;
+      return {
+        ...u,
+        phone: fullReveal ? phone : maskSensitive(phone),
+        nic: fullReveal ? nic : maskSensitive(nic),
+      };
+    })
+  );
 });
 
 r.patch('/users/:id/status', async (req, res) => {
@@ -84,13 +105,27 @@ r.get('/classes', async (req, res) => {
 r.post('/classes', async (req, res) => {
   const lacking = missing(req.body, ['name', 'subject', 'teacher_id']);
   if (lacking.length) return res.status(400).json({ error: `Missing: ${lacking.join(', ')}` });
+  const name = clean(req.body.name);
+  const subject = clean(req.body.subject);
+  const schedule = req.body.schedule === undefined || req.body.schedule === null ? null : clean(req.body.schedule);
+  const rawFee = req.body.monthly_fee === undefined || req.body.monthly_fee === '' ? 0 : req.body.monthly_fee;
+
+  const validationErr = [
+    text(name, 'Class name', { required: true, max: 100 }),
+    text(subject, 'Subject', { required: true, max: 80 }),
+    text(schedule, 'Schedule', { max: 120 }),
+    nonNegativeFee(rawFee, 'Monthly fee'),
+  ].find(Boolean);
+  if (validationErr) return res.status(400).json({ error: validationErr });
+
+  const monthlyFee = parseStrictNumber(rawFee);
   const teacher = await db
     .prepare("SELECT id FROM users WHERE id = ? AND role = 'teacher' AND status = 'active'")
     .get(Number(req.body.teacher_id));
   if (!teacher) return res.status(400).json({ error: 'Active teacher required' });
   const info = await db
     .prepare('INSERT INTO classes (name, subject, teacher_id, monthly_fee, schedule) VALUES (?, ?, ?, ?, ?) RETURNING id')
-    .run(clean(req.body.name), clean(req.body.subject), teacher.id, Number(req.body.monthly_fee) || 0, clean(req.body.schedule) || null);
+    .run(name, subject, teacher.id, monthlyFee, schedule || null);
   await audit(req, 'admin.class_create', { classId: info.lastInsertRowid });
   res.status(201).json({ id: info.lastInsertRowid });
 });
