@@ -10,7 +10,7 @@ import {
   parseStrictNumber,
   text,
 } from '../middleware/validate.js';
-import { reveal } from '../utils/fieldCrypto.js';
+import { maskSensitive, reveal } from '../utils/fieldCrypto.js';
 
 const r = Router();
 r.use(authenticate, requireRole('admin'));
@@ -32,7 +32,21 @@ r.get('/users', async (req, res) => {
   const rows = await db
     .prepare('SELECT id, name, email, role, status, phone, nic, created_at FROM users ORDER BY id')
     .all();
-  res.json(rows.map((u) => ({ ...u, phone: reveal(u.phone), nic: reveal(u.nic) })));
+  const fullReveal = req.query.reveal === 'true';
+  if (fullReveal) {
+    await audit(req, 'admin.pii_reveal', { count: rows.length });
+  }
+  res.json(
+    rows.map((u) => {
+      const phone = u.phone ? reveal(u.phone) : null;
+      const nic = u.nic ? reveal(u.nic) : null;
+      return {
+        ...u,
+        phone: fullReveal ? phone : maskSensitive(phone),
+        nic: fullReveal ? nic : maskSensitive(nic),
+      };
+    })
+  );
 });
 
 r.patch('/users/:id/status', async (req, res) => {
