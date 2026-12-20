@@ -3,7 +3,14 @@
 // verified client IP or authenticated user ID, HTTP 429 + Retry-After (RFC 6585),
 // bounded counter storage, and rate-limited violation logging.
 
-import { audit } from './audit.js';
+let auditFnPromise = null;
+function logRateLimitViolation(req, details) {
+  if (process.env.NODE_ENV === 'test') return;
+  auditFnPromise = auditFnPromise || import('./audit.js').then((m) => m.audit).catch(() => null);
+  auditFnPromise
+    .then((audit) => (audit ? audit(req, 'rate_limit.exceeded', details) : null))
+    .catch(() => {});
+}
 
 export const RATE_LIMIT_BUCKETS = {
   api: {
@@ -91,13 +98,11 @@ export const rateLimit = (bucket = 'api', overrides = null) => {
       // Log at most once per window per client to avoid audit log flooding.
       if (!entry.logged) {
         entry.logged = true;
-        Promise.resolve(
-          audit(req, 'rate_limit.exceeded', {
-            bucket,
-            limit: cfg.max,
-            path: req.originalUrl,
-          })
-        ).catch(() => {});
+        logRateLimitViolation(req, {
+          bucket,
+          limit: cfg.max,
+          path: req.originalUrl,
+        });
       }
       return res.status(429).json({
         error: 'Too many requests. Please try again later.',
