@@ -5,7 +5,7 @@ import { db } from '../db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { audit } from '../middleware/audit.js';
 import { canAccessClass, canEditMark } from '../middleware/access.js';
-import { upload, validateUploadedFile } from '../middleware/upload.js';
+import { storeValidatedUpload, upload } from '../middleware/upload.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import {
   attendanceStatus,
@@ -114,25 +114,54 @@ r.get('/classes/:id/materials', async (req, res) => {
   );
 });
 
-r.post('/classes/:id/materials', rateLimit('upload'), upload.single('file'), async (req, res) => {
-  const cls = await loadClass(req, res);
-  if (!cls) return;
-  if (!req.file) return res.status(400).json({ error: 'file is required' });
+async function authorizeMaterialUpload(req, res, next) {
   try {
-    await validateUploadedFile(req.file);
+    const cls = await loadClass(req, res);
+    if (!cls) return;
+    if (req.user.role !== 'admin' && cls.teacher_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    res.locals.uploadClassId = cls.id;
+    next();
   } catch (error) {
-    return res.status(400).json({ error: error.message });
+    next(error);
   }
-  const title = clean(req.body.title) || req.file.originalname;
-  const info = await db
-    .prepare(
-      `INSERT INTO materials (class_id, title, stored_name, original_name, mime, uploaded_by)
-       VALUES (?, ?, ?, ?, ?, ?) RETURNING id`
-    )
-    .run(cls.id, title, req.file.filename, req.file.originalname, req.file.mimetype, req.user.id);
-  await audit(req, 'teacher.material_upload', { classId: cls.id, materialId: info.lastInsertRowid, name: req.file.originalname });
-  res.status(201).json({ id: info.lastInsertRowid });
-});
+}
+
+r.post(
+  '/classes/:id/materials',
+  rateLimit('upload'),
+  authorizeMaterialUpload,
+  upload.single('file'),
+  async (req, res, next) => {
+    if (!req.file) return res.status(400).json({ error: 'file is required' });
+    try {
+      const classId = res.locals.uploadClassId;
+      const name = path.basename(req.file.originalname);
+      const title = clean(req.body.title) || name;
+      const materialId = await storeValidatedUpload(req.file, config.uploadDir, (mime) =>
+        db.transaction(async (client) => {
+          const info = await client.prepare(
+            `INSERT INTO materials (class_id, title, stored_name, original_name, mime, uploaded_by)
+             SELECT id, ?, ?, ?, ?, ? FROM classes
+             WHERE id = ? AND (teacher_id = ? OR ?::boolean)
+             RETURNING id`
+          ).run(title, req.file.filename, name, mime, req.user.id, classId, req.user.id, req.user.role === 'admin');
+          if (!info.changes) throw Object.assign(new Error('Forbidden'), { status: 403 });
+
+          // Commit the material and its audit entry together.
+          const details = JSON.stringify({ classId, materialId: info.lastInsertRowid, name });
+          await client.prepare('INSERT INTO audit_log (user_id, action, details, ip) VALUES (?, ?, ?, ?)')
+            .run(req.user.id, 'teacher.material_upload', details, req.ip);
+          return info.lastInsertRowid;
+        })
+      );
+      res.status(201).json({ id: materialId });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
 
 r.patch('/materials/:materialId', async (req, res) => {
   const material = await db.prepare('SELECT * FROM materials WHERE id = ?').get(Number(req.params.materialId));
