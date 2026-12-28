@@ -39,13 +39,17 @@ r.post('/register', rateLimit('register'), async (req, res, next) => {
     return res.status(409).json({ error: 'Email already registered' });
   }
 
+  // R05: Encrypt sensitive PII (phone, NIC) with AES-256-GCM before persisting.
+  const encryptedPhone = protect(phone);
+  const encryptedNic = protect(nic);
+
   const status = role === 'teacher' ? 'pending' : 'active';
   const info = await db
     .prepare(
       `INSERT INTO users (name, email, password_hash, role, status, phone, nic)
        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
     )
-    .run(name, email, bcrypt.hashSync(req.body.password, 10), role, status, protect(phone), protect(nic));
+    .run(name, email, bcrypt.hashSync(req.body.password, 10), role, status, encryptedPhone, encryptedNic);
 
   await audit(req, 'auth.register', { email, role }, info.lastInsertRowid);
   res.status(201).json({ id: info.lastInsertRowid, status });

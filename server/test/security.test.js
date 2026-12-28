@@ -16,6 +16,14 @@ import {
   rateLimit,
   resolveTrustProxy,
 } from '../src/middleware/rateLimit.js';
+import crypto from 'node:crypto';
+import {
+  isEncrypted,
+  maskNic,
+  maskPhone,
+  protect,
+  reveal,
+} from '../src/utils/fieldCrypto.js';
 
 test('baseline password policy accepts only passwords shorter than 6 characters', () => {
   assert.match(validatePassword('short'), /6 characters/);
@@ -265,4 +273,123 @@ test('R06: bounds counter store size and throttles violation audit logging', () 
   limiter(afterCooldown.req, afterCooldown.res, () => {});
   assert.equal(afterCooldown.res.statusCode, 429);
   assert.equal(loggedViolations.length, 2);
+});
+
+// ---- R05 (M5 - Amarakoon): Sensitive Data Protection & Encryption ----
+test('R05: encrypts and decrypts phone and NIC using AES-256-GCM with unique nonces', () => {
+  const originalKey = process.env.FIELD_ENCRYPTION_KEY;
+  process.env.FIELD_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+  try {
+    const phone = '0771234567';
+    const nic = '199912345678';
+
+    const encPhone1 = protect(phone);
+    const encPhone2 = protect(phone);
+    const encNic = protect(nic);
+
+    assert.equal(isEncrypted(encPhone1), true);
+    assert.equal(isEncrypted(encNic), true);
+    assert.notEqual(encPhone1, phone);
+    assert.notEqual(encNic, nic);
+    // Unique random nonce guarantees identical plaintexts produce different ciphertexts
+    assert.notEqual(encPhone1, encPhone2);
+    assert.equal(encPhone1.includes(phone), false);
+    assert.equal(encNic.includes(nic), false);
+
+    assert.equal(reveal(encPhone1), phone);
+    assert.equal(reveal(encPhone2), phone);
+    assert.equal(reveal(encNic), nic);
+
+    // Null/empty values remain null
+    assert.equal(protect(null), null);
+    assert.equal(protect(undefined), null);
+    assert.equal(protect(''), null);
+    assert.equal(reveal(null), null);
+    assert.equal(reveal(''), null);
+  } finally {
+    if (originalKey === undefined) {
+      delete process.env.FIELD_ENCRYPTION_KEY;
+    } else {
+      process.env.FIELD_ENCRYPTION_KEY = originalKey;
+    }
+  }
+});
+
+test('R05: requires a valid environment key and fails closed when key is missing, weak, or wrong', () => {
+  const originalKey = process.env.FIELD_ENCRYPTION_KEY;
+  try {
+    delete process.env.FIELD_ENCRYPTION_KEY;
+    assert.throws(() => protect('199912345678'), /FIELD_ENCRYPTION_KEY/);
+
+    process.env.FIELD_ENCRYPTION_KEY = 'short';
+    assert.throws(() => protect('0771234567'), /at least 16 characters/);
+
+    const keyA = crypto.randomBytes(32).toString('hex');
+    const keyB = crypto.randomBytes(32).toString('hex');
+    process.env.FIELD_ENCRYPTION_KEY = keyA;
+    const encrypted = protect('0771234567');
+
+    process.env.FIELD_ENCRYPTION_KEY = keyB;
+    assert.throws(() => reveal(encrypted), /integrity check failed/);
+  } finally {
+    if (originalKey === undefined) {
+      delete process.env.FIELD_ENCRYPTION_KEY;
+    } else {
+      process.env.FIELD_ENCRYPTION_KEY = originalKey;
+    }
+  }
+});
+
+test('R05: rejects tampered ciphertext, nonce, auth tag, and malformed envelopes', () => {
+  const key = crypto.randomBytes(32).toString('hex');
+  const encrypted = protect('199912345678', { key });
+  const [prefix, version, ivB64, tagB64, dataB64] = encrypted.split(':');
+
+  const flipFirstByte = (b64) => {
+    const buf = Buffer.from(b64, 'base64');
+    buf[0] ^= 0x01;
+    return buf.toString('base64');
+  };
+
+  // Tampered ciphertext
+  const badCiphertext = [prefix, version, ivB64, tagB64, flipFirstByte(dataB64)].join(':');
+  assert.throws(() => reveal(badCiphertext, { key }), /integrity check failed/);
+
+  // Tampered authentication tag
+  const badTag = [prefix, version, ivB64, flipFirstByte(tagB64), dataB64].join(':');
+  assert.throws(() => reveal(badTag, { key }), /integrity check failed/);
+
+  // Tampered nonce/IV
+  const badIv = [prefix, version, flipFirstByte(ivB64), tagB64, dataB64].join(':');
+  assert.throws(() => reveal(badIv, { key }), /integrity check failed/);
+
+  // Wrong version/prefix or malformed envelope
+  assert.throws(() => reveal(`enc:v2:${ivB64}:${tagB64}:${dataB64}`, { key }), /Invalid encrypted field format/);
+  assert.throws(() => reveal(`${prefix}:${version}:${ivB64}:${tagB64}`, { key }), /Invalid encrypted field format/);
+  assert.throws(() => reveal('not-encrypted-plaintext', { key }), /Invalid encrypted field format/);
+
+  // Tampered `enc:` value is still rejected even when legacy plaintext fallback is enabled
+  assert.throws(
+    () => reveal(`enc:v2:${ivB64}:${tagB64}:${dataB64}`, { key, allowLegacyPlaintext: true }),
+    /Invalid encrypted field format/
+  );
+  assert.equal(reveal('0771112222', { key, allowLegacyPlaintext: true }), '0771112222');
+
+  // Optional AAD prevents cross-field ciphertext swapping
+  const phoneEnc = protect('0771234567', { key, aad: 'users.phone' });
+  assert.equal(reveal(phoneEnc, { key, aad: 'users.phone' }), '0771234567');
+  assert.throws(() => reveal(phoneEnc, { key, aad: 'users.nic' }), /integrity check failed/);
+});
+
+test('R05: masks phone and NIC values while keeping only trailing digits', () => {
+  assert.equal(maskPhone('0771112222'), '******2222');
+  assert.equal(maskPhone('+94 77 111 2222'), '+** ** *** 2222');
+  assert.equal(maskPhone('1234'), '****');
+  assert.equal(maskPhone(''), null);
+  assert.equal(maskPhone(null), null);
+
+  assert.equal(maskNic('198812345601'), '********5601');
+  assert.equal(maskNic('881234567V'), '******567V');
+  assert.equal(maskNic('1234'), '****');
+  assert.equal(maskNic(undefined), null);
 });
