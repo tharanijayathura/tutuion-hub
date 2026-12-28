@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import { validatePassword } from '../src/middleware/passwordPolicy.js';
 import { checkLockout, recordFailure, recordSuccess } from '../src/middleware/lockout.js';
@@ -30,18 +32,43 @@ import {
   reveal,
 } from '../src/utils/fieldCrypto.js';
 
-test('baseline password policy accepts only passwords shorter than 6 characters', () => {
-  assert.match(validatePassword('short'), /6 characters/);
-  assert.equal(validatePassword('weak12'), null);
+test('baseline password policy rejects passwords shorter than 12 characters', () => {
+  assert.match(validatePassword('short'), /12 characters/);
+  assert.match(validatePassword('weak12'), /12 characters/);
+  assert.equal(validatePassword('Sup3r-Secret!'), null);
 });
 
-test('lockout blocks repeated failures and resets on success', () => {
+async function r01DatabaseReady(t) {
+  if (!process.env.DATABASE_URL) {
+    const dotenv = (await import('dotenv')).default;
+    dotenv.config({ path: path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '.env') });
+  }
+  if (!process.env.DATABASE_URL) {
+    t.skip('DATABASE_URL is not set');
+    return false;
+  }
+  return true;
+}
+
+test('lockout blocks repeated failures and resets on success', async (t) => {
+  if (!(await r01DatabaseReady(t))) return;
   const email = `lockout-${Date.now()}@example.com`;
   const ip = '127.0.0.1';
-  for (let i = 0; i < 20; i += 1) recordFailure(email, ip);
-  assert.equal(checkLockout(email, ip).locked, false);
-  recordSuccess(email, ip);
-  assert.equal(checkLockout(email, ip).locked, false);
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal((await checkLockout(email, ip)).locked, false);
+      await recordFailure(email, ip);
+    }
+    assert.equal((await checkLockout(email, ip)).locked, false);
+    await recordFailure(email, ip);
+    const locked = await checkLockout(email, ip);
+    assert.equal(locked.locked, true);
+    assert.ok(locked.retryAfterSeconds >= 14 * 60 && locked.retryAfterSeconds <= 16 * 60);
+    await recordSuccess(email, ip);
+    assert.equal((await checkLockout(email, ip)).locked, false);
+  } finally {
+    await recordSuccess(email, ip);
+  }
 });
 
 // ---- R04 (M4 - Jayasooriya): Input Validation & Data Integrity ----
@@ -559,4 +586,241 @@ test('R03: removes rejected and rolled-back files and keeps successfully stored 
   assert.equal(result, 42);
   assert.deepEqual(await fs.readFile(path.join(directory, saved.filename)), r03Pdf);
   assert.deepEqual(await fs.readdir(pending), []);
+});
+
+// ---- R01 (M1): Authentication & Password Security ----
+test('R01: password policy enforces length, the bcrypt byte limit, and breached passwords', () => {
+  assert.match(validatePassword('short-pass'), /12 characters/);
+  assert.match(validatePassword('x'.repeat(65)), /64 characters/);
+  assert.match(validatePassword('😀'.repeat(19)), /72 bytes/);
+  assert.equal(validatePassword('😀'.repeat(18)), null);
+  assert.equal(validatePassword(`${'A'.repeat(64)}`), null);
+  assert.match(validatePassword('password1234'), /too common/);
+  assert.match(validatePassword('Password1234'), /too common/);
+  assert.equal(validatePassword('Sup3r-Secret!'), null);
+  assert.match(validatePassword(null), /12 characters/);
+});
+
+function r01LoadConfig(env) {
+  const configFile = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'config.js');
+  return spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(configFile).href)})`],
+    { env: { ...process.env, ...env }, encoding: 'utf8' }
+  );
+}
+
+test('R01: production requires a unique JWT_SECRET of at least 32 characters', () => {
+  for (const secret of ['', 'dev-secret-change-me', 'short-secret']) {
+    const result = r01LoadConfig({ NODE_ENV: 'production', JWT_SECRET: secret });
+    assert.notEqual(result.status, 0);
+    assert.match(`${result.stderr}`, /JWT_SECRET/);
+  }
+  const accepted = r01LoadConfig({ NODE_ENV: 'production', JWT_SECRET: 'a'.repeat(32) });
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const development = r01LoadConfig({ NODE_ENV: 'development', JWT_SECRET: '' });
+  assert.equal(development.status, 0, development.stderr);
+});
+
+function r01Response() {
+  return {
+    statusCode: 200,
+    body: null,
+    cookies: [],
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    },
+    cookie(name, value, options) {
+      this.cookies.push({ name, value, options });
+      return this;
+    },
+    clearCookie() {
+      return this;
+    },
+  };
+}
+
+test('R01: lockout persists five failures, does not extend an active lock, and starts over after expiry', async (t) => {
+  if (!(await r01DatabaseReady(t))) return;
+  const email = `r01-lock-${Date.now()}@example.com`;
+  const ip = '198.51.100.40';
+  const db = (await import('../src/db.js')).db;
+  try {
+    const results = await Promise.all(Array.from({ length: 8 }, () => recordFailure(email, ip)));
+    assert.ok(results.every((result) => result.failures <= 5));
+    const lockedRow = await db.prepare('SELECT failures, locked_until FROM login_attempts WHERE email = ?').get(email);
+    assert.equal(Number(lockedRow.failures), 5);
+    const lockedUntil = new Date(lockedRow.locked_until).getTime();
+    assert.ok(lockedUntil > Date.now());
+    await recordFailure(email, ip);
+    const afterBlocked = await db.prepare('SELECT failures, locked_until FROM login_attempts WHERE email = ?').get(email);
+    assert.equal(Number(afterBlocked.failures), 5);
+    assert.equal(new Date(afterBlocked.locked_until).getTime(), lockedUntil);
+
+    await db.prepare(
+      `UPDATE login_attempts SET failures = 5, locked_until = CURRENT_TIMESTAMP - INTERVAL '1 minute' WHERE email = ?`
+    ).run(email);
+    assert.equal((await checkLockout(email, ip)).locked, false);
+    const restarted = await recordFailure(email, ip);
+    assert.equal(restarted.failures, 1);
+    assert.equal(restarted.locked, false);
+  } finally {
+    await recordSuccess(email, ip);
+  }
+});
+
+test('R01: login stays generic, accepts cost-10 demo hashes, and pins HS256 session cookies', async (t) => {
+  if (!(await r01DatabaseReady(t))) return;
+  const bcrypt = (await import('bcryptjs')).default;
+  const jwt = (await import('jsonwebtoken')).default;
+  const { db } = await import('../src/db.js');
+  const { config } = await import('../src/config.js');
+  const { authenticate } = await import('../src/middleware/auth.js');
+  const authRouter = (await import('../src/routes/auth.js')).default;
+  const handler = (routePath) => {
+    const layer = authRouter.stack.find((entry) => entry.route?.path === routePath && entry.route.methods.post);
+    return layer.route.stack.at(-1).handle;
+  };
+  const register = handler('/register');
+  const login = handler('/login');
+  const stamp = Date.now();
+  const created = [];
+
+  async function addUser(email, password, status, cost) {
+    const info = await db.prepare(
+      'INSERT INTO users (name, email, password_hash, role, status) VALUES (?, ?, ?, ?, ?) RETURNING id'
+    ).run('R01 User', email, await bcrypt.hash(password, cost), 'student', status);
+    created.push({ id: info.lastInsertRowid, email });
+    return info.lastInsertRowid;
+  }
+
+  try {
+    const rejected = r01Response();
+    await register(
+      { body: { name: 'R01 User', email: `r01-short-${stamp}@example.com`, password: 'short-pass', role: 'student' }, ip: '198.51.100.50' },
+      rejected,
+      (error) => { throw error; }
+    );
+    assert.equal(rejected.statusCode, 400);
+    assert.match(rejected.body.error, /12 characters/);
+
+    const registeredEmail = `r01-new-${stamp}@example.com`;
+    const registered = r01Response();
+    await register(
+      {
+        body: { name: 'R01 User', email: registeredEmail, password: 'Sup3r-Secret!', role: 'student', phone: '', nic: '' },
+        ip: '198.51.100.51',
+      },
+      registered,
+      (error) => { throw error; }
+    );
+    assert.equal(registered.statusCode, 201);
+    created.push({ id: registered.body.id, email: registeredEmail });
+    const stored = await db.prepare('SELECT password_hash FROM users WHERE email = ?').get(registeredEmail);
+    assert.match(stored.password_hash, /^\$2[ab]\$12\$/);
+
+    const demoEmail = `r01-demo-${stamp}@example.com`;
+    await addUser(demoEmail, 'Student@123', 'active', 10);
+    const demoLogin = r01Response();
+    await login(
+      { body: { email: demoEmail, password: 'Student@123' }, ip: '198.51.100.52' },
+      demoLogin,
+      (error) => { throw error; }
+    );
+    assert.equal(demoLogin.statusCode, 200);
+    assert.equal(demoLogin.cookies[0].name, 'token');
+    const session = jwt.decode(demoLogin.cookies[0].value, { complete: true });
+    assert.equal(session.header.alg, 'HS256');
+    assert.equal(session.payload.role, 'student');
+    assert.equal(session.payload.exp - session.payload.iat, 8 * 60 * 60);
+    assert.deepEqual(demoLogin.cookies[0].options, config.cookie);
+
+    let nextCalled = false;
+    const acceptedRequest = { cookies: { token: demoLogin.cookies[0].value } };
+    const acceptedResponse = r01Response();
+    await authenticate(acceptedRequest, acceptedResponse, () => { nextCalled = true; });
+    assert.equal(nextCalled, true);
+    assert.equal(acceptedRequest.user.email, demoEmail);
+
+    const otherAlgorithm = jwt.sign(
+      { sub: created.find((user) => user.email === demoEmail).id, role: 'student' },
+      config.jwtSecret,
+      { algorithm: 'HS384', expiresIn: '8h' }
+    );
+    let rejectedNext = false;
+    const rejectedResponse = r01Response();
+    await authenticate({ cookies: { token: otherAlgorithm } }, rejectedResponse, () => { rejectedNext = true; });
+    assert.equal(rejectedNext, false);
+    assert.equal(rejectedResponse.statusCode, 401);
+
+    const unknown = r01Response();
+    await login(
+      { body: { email: `r01-missing-${stamp}@example.com`, password: 'Student@123' }, ip: '198.51.100.53' },
+      unknown,
+      (error) => { throw error; }
+    );
+    const wrong = r01Response();
+    await login(
+      { body: { email: demoEmail, password: 'not-the-password' }, ip: '198.51.100.54' },
+      wrong,
+      (error) => { throw error; }
+    );
+    assert.equal(unknown.statusCode, 401);
+    assert.equal(wrong.statusCode, 401);
+    assert.deepEqual(unknown.body, wrong.body);
+    assert.equal(unknown.body.error, 'Invalid email or password');
+
+    const pendingEmail = `r01-pending-${stamp}@example.com`;
+    await addUser(pendingEmail, 'Teacher@123', 'pending', 10);
+    const pending = r01Response();
+    await login(
+      { body: { email: pendingEmail, password: 'Teacher@123' }, ip: '198.51.100.55' },
+      pending,
+      (error) => { throw error; }
+    );
+    assert.equal(pending.statusCode, 401);
+    assert.deepEqual(pending.body, unknown.body);
+    assert.equal(pending.cookies.length, 0);
+
+    await recordSuccess(demoEmail, '198.51.100.56');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const failed = r01Response();
+      await login(
+        { body: { email: demoEmail, password: 'not-the-password' }, ip: '198.51.100.56' },
+        failed,
+        (error) => { throw error; }
+      );
+    }
+    const blocked = r01Response();
+    await login(
+      { body: { email: demoEmail, password: 'Student@123' }, ip: '198.51.100.57' },
+      blocked,
+      (error) => { throw error; }
+    );
+    assert.equal(blocked.statusCode, 429);
+    assert.equal(blocked.body.error, 'Account temporarily locked');
+    const lockedRow = await db.prepare('SELECT locked_until FROM login_attempts WHERE email = ?').get(demoEmail);
+    const lockedUntil = new Date(lockedRow.locked_until).getTime();
+    const blockedAgain = r01Response();
+    await login(
+      { body: { email: demoEmail, password: 'not-the-password' }, ip: '198.51.100.58' },
+      blockedAgain,
+      (error) => { throw error; }
+    );
+    const stillLocked = await db.prepare('SELECT locked_until FROM login_attempts WHERE email = ?').get(demoEmail);
+    assert.equal(new Date(stillLocked.locked_until).getTime(), lockedUntil);
+  } finally {
+    for (const user of created) {
+      await db.prepare('DELETE FROM login_attempts WHERE email = ?').run(user.email);
+      await db.prepare('DELETE FROM audit_log WHERE user_id = ? OR details LIKE ?').run(user.id, `%${user.email}%`);
+      await db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+    }
+    await db.prepare('DELETE FROM login_attempts WHERE email = ?').run(`r01-missing-${stamp}@example.com`);
+    await db.prepare('DELETE FROM audit_log WHERE details LIKE ?').run(`%r01-missing-${stamp}@example.com%`);
+  }
 });

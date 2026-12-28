@@ -12,6 +12,9 @@ import { clean, email as validateEmail, missing, text } from '../middleware/vali
 import { protect } from '../utils/fieldCrypto.js';
 
 const r = Router();
+const INVALID_LOGIN = 'Invalid email or password';
+// Fixed cost-12 hash so unknown emails take a real bcrypt compare.
+const DUMMY_PASSWORD_HASH = '$2a$12$7Oi/Awxx8Si/uGkk3lRfYepUoEKEeJGgHb.JEreI7E8M5S6FynQLm';
 
 // Self-registration: students and parents are active immediately,
 // teachers wait for admin approval. Admins cannot self-register.
@@ -49,7 +52,7 @@ r.post('/register', rateLimit('register'), async (req, res, next) => {
       `INSERT INTO users (name, email, password_hash, role, status, phone, nic)
        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
     )
-    .run(name, email, bcrypt.hashSync(req.body.password, 10), role, status, encryptedPhone, encryptedNic);
+    .run(name, email, await bcrypt.hash(req.body.password, 12), role, status, encryptedPhone, encryptedNic);
 
   await audit(req, 'auth.register', { email, role }, info.lastInsertRowid);
   res.status(201).json({ id: info.lastInsertRowid, status });
@@ -63,26 +66,29 @@ r.post('/login', rateLimit('login'), async (req, res, next) => {
   const email = String(clean(req.body.email) || '').toLowerCase();
   const password = String(req.body.password || '');
 
-  const lock = checkLockout(email, req.ip);
+  const lock = await checkLockout(email, req.ip);
   if (lock.locked) {
     return res.status(429).json({ error: 'Account temporarily locked', retryAfterSeconds: lock.retryAfterSeconds });
   }
 
   const user = await db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    recordFailure(email, req.ip);
+  const passwordOk = user
+    ? await bcrypt.compare(password, user.password_hash)
+    : await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+  if (!user || !passwordOk) {
+    await recordFailure(email, req.ip);
     await audit(req, 'auth.login_failed', { email }, null);
-    return res.status(401).json({ error: 'Invalid email or password' });
+    return res.status(401).json({ error: INVALID_LOGIN });
   }
   if (user.status !== 'active') {
-    return res.status(403).json({
-      error: user.status === 'pending' ? 'Account awaiting admin approval' : 'Account suspended',
-    });
+    await audit(req, 'auth.login_failed', { email, status: user.status }, null);
+    return res.status(401).json({ error: INVALID_LOGIN });
   }
 
-  recordSuccess(email, req.ip);
+  await recordSuccess(email, req.ip);
   const token = jwt.sign({ sub: user.id, role: user.role }, config.jwtSecret, {
     expiresIn: config.jwtExpires,
+    algorithm: 'HS256',
   });
   res.cookie('token', token, config.cookie);
   await audit(req, 'auth.login', {}, user.id);
