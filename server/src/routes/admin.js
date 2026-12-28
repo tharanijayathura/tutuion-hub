@@ -10,7 +10,7 @@ import {
   parseStrictNumber,
   text,
 } from '../middleware/validate.js';
-import { reveal } from '../utils/fieldCrypto.js';
+import { maskNic, maskPhone, reveal } from '../utils/fieldCrypto.js';
 
 const r = Router();
 r.use(authenticate, requireRole('admin'));
@@ -28,11 +28,22 @@ r.get('/summary', async (req, res) => {
 });
 
 // ---- Users --------------------------------------------------------
-r.get('/users', async (req, res) => {
-  const rows = await db
-    .prepare('SELECT id, name, email, role, status, phone, nic, created_at FROM users ORDER BY id')
-    .all();
-  res.json(rows.map((u) => ({ ...u, phone: reveal(u.phone), nic: reveal(u.nic) })));
+r.get('/users', async (req, res, next) => {
+  try {
+    const rows = await db
+      .prepare('SELECT id, name, email, role, status, phone, nic, created_at FROM users ORDER BY id')
+      .all();
+    // R05: Decrypt authenticated ciphertext and return masked phone/NIC in list responses.
+    res.json(
+      rows.map((u) => ({
+        ...u,
+        phone: maskPhone(reveal(u.phone, { allowLegacyPlaintext: true })),
+        nic: maskNic(reveal(u.nic, { allowLegacyPlaintext: true })),
+      }))
+    );
+  } catch (error) {
+    next(error);
+  }
 });
 
 r.patch('/users/:id/status', async (req, res) => {
