@@ -1,0 +1,33 @@
+name: CI Security & Build Checks
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run security unit tests (R01-R06)
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-test-jwt-secret-minimum-32-bytes-long-0001
+          FIELD_ENCRYPTION_KEY: ci-test-field-encryption-key-32-bytes-0001
+        run: npm test
+
+      - name: Build React client
+        run: npm run build

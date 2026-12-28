@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { db } from '../db.js';
@@ -13,8 +14,8 @@ import { protect } from '../utils/fieldCrypto.js';
 
 const r = Router();
 const INVALID_LOGIN = 'Invalid email or password';
-// Fixed cost-12 hash so unknown emails take a real bcrypt compare.
-const DUMMY_PASSWORD_HASH = '$2a$12$7Oi/Awxx8Si/uGkk3lRfYepUoEKEeJGgHb.JEreI7E8M5S6FynQLm';
+// Dynamically generated cost-12 hash so unknown emails take a real bcrypt compare without hard-coding a secret literal.
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), 12);
 
 // Self-registration: students and parents are active immediately,
 // teachers wait for admin approval. Admins cannot self-register.

@@ -32,11 +32,19 @@ export function text(value, field, { required = false, min = 0, max = 120 } = {}
 }
 
 export function email(value) {
-  return typeof value === 'string' &&
-    value.length <= 254 &&
-    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
-    ? null
-    : 'Valid email is required';
+  if (typeof value !== 'string' || value.length === 0 || value.length > 254 || /\s/.test(value)) {
+    return 'Valid email is required';
+  }
+  const parts = value.split('@');
+  if (parts.length !== 2) {
+    return 'Valid email is required';
+  }
+  const [local, domain] = parts;
+  const dotIndex = domain.indexOf('.');
+  if (!local || dotIndex <= 0 || dotIndex === domain.length - 1 || domain.endsWith('.')) {
+    return 'Valid email is required';
+  }
+  return null;
 }
 
 export function month(value) {

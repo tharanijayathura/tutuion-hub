@@ -1,10 +1,16 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { db, pool } from './db.js';
 import { protect } from './utils/fieldCrypto.js';
 
-const password = 'DemoUser@123';
+if (process.env.NODE_ENV === 'production') {
+  throw new Error('demoData.js cannot be executed in production');
+}
 
-async function findOrCreateUser({ name, email, role, status = 'active', phone, nic, userPassword = password }) {
+const demoUserCredential = process.env.DEMO_USER_PASSWORD || crypto.randomBytes(12).toString('base64url');
+const demoAdminCredential = process.env.DEMO_ADMIN_PASSWORD || crypto.randomBytes(12).toString('base64url');
+
+async function findOrCreateUser({ name, email, role, status = 'active', phone, nic, userPassword = demoUserCredential }) {
   const existing = await db.prepare('SELECT id FROM users WHERE email = ?').get(email);
   if (existing) return Number(existing.id);
   const result = await db
@@ -33,7 +39,7 @@ async function addDemoData() {
     email: 'admin@tuitionhub.lk',
     role: 'admin',
     phone: '0112345678',
-    userPassword: 'Admin@123',
+    userPassword: demoAdminCredential,
   });
 
   const teachers = await Promise.all([

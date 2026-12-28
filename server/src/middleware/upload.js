@@ -6,7 +6,7 @@ import { inflateRawSync } from 'node:zlib';
 import multer from 'multer';
 import { config } from '../config.js';
 
-const MAX_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_FILE_SIZE = 8_000_000;
 const MAX_MANIFEST_SIZE = 256 * 1024;
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 const JPEG_HEADER = Buffer.from('ffd8ff', 'hex');
@@ -102,6 +102,82 @@ function readOfficeParts(bytes, requiredNames) {
   return offset === directoryEnd && parts.size === requiredNames.length ? parts : null;
 }
 
+function stripXmlComments(text) {
+  let result = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('<!--', cursor);
+    if (start === -1) {
+      result += text.slice(cursor);
+      break;
+    }
+    result += text.slice(cursor, start);
+    const end = text.indexOf('-->', start + 4);
+    if (end === -1) break;
+    cursor = end + 3;
+  }
+  return result;
+}
+
+function readXmlAttribute(tag, attrName) {
+  let searchFrom = 0;
+  while (searchFrom < tag.length) {
+    const idx = tag.indexOf(attrName, searchFrom);
+    if (idx === -1) return null;
+    const before = idx > 0 ? tag[idx - 1] : '';
+    if (before === ' ' || before === '\t' || before === '\n' || before === '\r') {
+      let pos = idx + attrName.length;
+      while (pos < tag.length && (tag[pos] === ' ' || tag[pos] === '\t' || tag[pos] === '\n' || tag[pos] === '\r')) {
+        pos += 1;
+      }
+      if (tag[pos] === '=') {
+        pos += 1;
+        while (pos < tag.length && (tag[pos] === ' ' || tag[pos] === '\t' || tag[pos] === '\n' || tag[pos] === '\r')) {
+          pos += 1;
+        }
+        const quote = tag[pos];
+        if (quote === '"' || quote === "'") {
+          const end = tag.indexOf(quote, pos + 1);
+          if (end !== -1) return tag.slice(pos + 1, end);
+        }
+      }
+    }
+    searchFrom = idx + attrName.length;
+  }
+  return null;
+}
+
+function extractOverrideTags(xmlText) {
+  const tags = [];
+  let cursor = 0;
+  while (cursor < xmlText.length) {
+    const lt = xmlText.indexOf('<', cursor);
+    if (lt === -1) break;
+    const gt = xmlText.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    const tag = xmlText.slice(lt, gt + 1);
+    let nameEnd = 1;
+    while (
+      nameEnd < tag.length &&
+      tag[nameEnd] !== ' ' &&
+      tag[nameEnd] !== '\t' &&
+      tag[nameEnd] !== '\n' &&
+      tag[nameEnd] !== '\r' &&
+      tag[nameEnd] !== '/' &&
+      tag[nameEnd] !== '>'
+    ) {
+      nameEnd += 1;
+    }
+    const rawName = tag.slice(1, nameEnd);
+    const localName = rawName.includes(':') ? rawName.split(':').pop() : rawName;
+    if (localName === 'Override') {
+      tags.push(tag);
+    }
+    cursor = gt + 1;
+  }
+  return tags;
+}
+
 function isOfficeDocument(bytes, mainPart, contentType) {
   const manifestName = '[Content_Types].xml';
   const parts = readOfficeParts(bytes, [manifestName, '_rels/.rels', mainPart]);
@@ -118,11 +194,11 @@ function isOfficeDocument(bytes, mainPart, contentType) {
     return false;
   }
   if (xml.length !== manifest.size) return false;
-  const manifestText = xml.toString('utf8').replace(/<!--[\s\S]*?-->/g, '');
-  return [...manifestText.matchAll(/<(?:[\w.-]+:)?Override\s+[^>]*>/g)].some(([tag]) => {
-    const part = tag.match(/\sPartName\s*=\s*(['"])([^'"]+)\1/);
-    const type = tag.match(/\sContentType\s*=\s*(['"])([^'"]+)\1/);
-    return part?.[2] === '/' + mainPart && type?.[2] === contentType;
+  const manifestText = stripXmlComments(xml.toString('utf8'));
+  return extractOverrideTags(manifestText).some((tag) => {
+    const part = readXmlAttribute(tag, 'PartName');
+    const type = readXmlAttribute(tag, 'ContentType');
+    return part === '/' + mainPart && type === contentType;
   });
 }
 
