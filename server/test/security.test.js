@@ -824,3 +824,340 @@ test('R01: login stays generic, accepts cost-10 demo hashes, and pins HS256 sess
     await db.prepare('DELETE FROM audit_log WHERE details LIKE ?').run(`%r01-missing-${stamp}@example.com%`);
   }
 });
+
+// ---- DAST-01 & R02 (M2): Content Security Policy & Resource-Level Authorization ----
+async function startTestServer(app) {
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve, reject) => {
+    server.once('listening', resolve);
+    server.once('error', reject);
+  });
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    async close() {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('DAST-01: Content Security Policy includes base-uri, form-action, object-src and preserves security headers', async (t) => {
+  if (!(await r01DatabaseReady(t))) return;
+  const { app } = await import('../src/index.js');
+  const srv = await startTestServer(app);
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-powered-by'), null);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    assert.equal(res.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+    assert.equal(res.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+
+    const csp = res.headers.get('content-security-policy');
+    assert.ok(csp, 'Content-Security-Policy header must be present');
+    const directives = csp.split(';').map((part) => part.trim()).filter(Boolean);
+    assert.ok(directives.includes("default-src 'self'"));
+    assert.ok(directives.includes("base-uri 'self'"));
+    assert.ok(directives.includes("form-action 'self'"));
+    assert.ok(directives.includes("object-src 'none'"));
+    assert.ok(directives.includes("img-src 'self' data:"));
+    assert.ok(directives.includes("style-src 'self' 'unsafe-inline'"));
+    assert.ok(directives.includes("script-src 'self'"));
+    assert.ok(directives.includes("frame-ancestors 'none'"));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('R02: portal and teacher routes enforce ownership, enrollment, role guards, and denial audit logging', async (t) => {
+  if (!(await r01DatabaseReady(t))) return;
+  const jwt = (await import('jsonwebtoken')).default;
+  const { db } = await import('../src/db.js');
+  const { config } = await import('../src/config.js');
+  const { app } = await import('../src/index.js');
+
+  const stamp = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const createdUserIds = [];
+  const createdClassIds = [];
+  const createdMaterialFiles = [];
+  const srv = await startTestServer(app);
+
+  async function createUser(name, role) {
+    const email = `r02-${role}-${stamp}-${createdUserIds.length}@example.com`;
+    const info = await db
+      .prepare(
+        'INSERT INTO users (name, email, password_hash, role, status) VALUES (?, ?, ?, ?, ?) RETURNING id'
+      )
+      .run(name, email, '$2a$10$dummyhashfortestingonly000000000000000000000000000', role, 'active');
+    createdUserIds.push(info.lastInsertRowid);
+    const token = jwt.sign({ sub: info.lastInsertRowid, role }, config.jwtSecret, {
+      algorithm: 'HS256',
+      expiresIn: '1h',
+    });
+    return { id: info.lastInsertRowid, role, cookie: `token=${token}` };
+  }
+
+  async function apiCall(method, routePath, { cookie, body, form } = {}) {
+    const headers = {};
+    if (cookie) headers.Cookie = cookie;
+    let payload;
+    if (form) {
+      payload = form;
+    } else if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      payload = JSON.stringify(body);
+    }
+    const res = await fetch(`${srv.baseUrl}${routePath}`, { method, headers, body: payload });
+    const textBody = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(textBody);
+    } catch {
+      /* non-JSON response such as file download */
+    }
+    return { status: res.status, json, text: textBody, headers: res.headers };
+  }
+
+  async function latestDeniedLog(userId, resourceId = null) {
+    const rows = await db
+      .prepare("SELECT * FROM audit_log WHERE user_id = ? AND action = 'access.denied' ORDER BY id DESC LIMIT 10")
+      .all(userId);
+    if (resourceId === null) return rows[0] || null;
+    return rows.find((row) => {
+      try {
+        const parsed = JSON.parse(row.details);
+        return Number(parsed.resourceId) === Number(resourceId);
+      } catch {
+        return false;
+      }
+    }) || null;
+  }
+
+  try {
+    const admin = await createUser('R02 Admin', 'admin');
+    const teacherA = await createUser('R02 Teacher A', 'teacher');
+    const teacherB = await createUser('R02 Teacher B', 'teacher');
+    const student1 = await createUser('R02 Student 1', 'student');
+    const student2 = await createUser('R02 Student 2', 'student');
+    const parent1 = await createUser('R02 Parent 1', 'parent');
+    const parent2 = await createUser('R02 Parent 2', 'parent');
+
+    const clsA = (
+      await db
+        .prepare('INSERT INTO classes (name, subject, teacher_id, monthly_fee) VALUES (?, ?, ?, ?) RETURNING id')
+        .run(`R02 Class A ${stamp}`, 'Mathematics', teacherA.id, 3000)
+    ).lastInsertRowid;
+    createdClassIds.push(clsA);
+
+    const clsB = (
+      await db
+        .prepare('INSERT INTO classes (name, subject, teacher_id, monthly_fee) VALUES (?, ?, ?, ?) RETURNING id')
+        .run(`R02 Class B ${stamp}`, 'Science', teacherB.id, 3500)
+    ).lastInsertRowid;
+    createdClassIds.push(clsB);
+
+    await db.prepare('INSERT INTO enrollments (class_id, student_id) VALUES (?, ?)').run(clsA, student1.id);
+    await db.prepare('INSERT INTO enrollments (class_id, student_id) VALUES (?, ?)').run(clsB, student2.id);
+    await db.prepare('INSERT INTO parent_links (parent_id, student_id) VALUES (?, ?)').run(parent1.id, student1.id);
+
+    const storedMatA = `r02-test-${stamp}-a.pdf`;
+    const matAPath = path.join(config.uploadDir, storedMatA);
+    await fs.writeFile(matAPath, '%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+    createdMaterialFiles.push(matAPath);
+
+    const matAId = (
+      await db
+        .prepare(
+          'INSERT INTO materials (class_id, title, stored_name, original_name, mime, uploaded_by) VALUES (?, ?, ?, ?, ?, ?) RETURNING id'
+        )
+        .run(clsA, 'Class A Notes', storedMatA, 'notes-a.pdf', 'application/pdf', teacherA.id)
+    ).lastInsertRowid;
+
+    const markAId = (
+      await db
+        .prepare(
+          'INSERT INTO marks (class_id, student_id, assessment, score, max_score, entered_by) VALUES (?, ?, ?, ?, ?, ?) RETURNING id'
+        )
+        .run(clsA, student1.id, 'Midterm', 85, 100, teacherA.id)
+    ).lastInsertRowid;
+
+    // 1. Unauthenticated requests return 401
+    const unauthDash = await apiCall('GET', `/api/portal/students/${student1.id}/dashboard`);
+    assert.equal(unauthDash.status, 401);
+
+    // 2. Invalid IDs return 400 cleanly
+    const badIdDash = await apiCall('GET', '/api/portal/students/abc/dashboard', { cookie: admin.cookie });
+    assert.equal(badIdDash.status, 400);
+
+    // 3. Portal student dashboard: authorized vs unauthorized + audit log
+    const ownDash = await apiCall('GET', `/api/portal/students/${student1.id}/dashboard`, { cookie: student1.cookie });
+    assert.equal(ownDash.status, 200);
+    assert.equal(ownDash.json.student.id, student1.id);
+
+    const linkedParentDash = await apiCall('GET', `/api/portal/students/${student1.id}/dashboard`, { cookie: parent1.cookie });
+    assert.equal(linkedParentDash.status, 200);
+
+    const adminDash = await apiCall('GET', `/api/portal/students/${student2.id}/dashboard`, { cookie: admin.cookie });
+    assert.equal(adminDash.status, 200);
+
+    const idorStudentDash = await apiCall('GET', `/api/portal/students/${student2.id}/dashboard`, { cookie: student1.cookie });
+    assert.equal(idorStudentDash.status, 403);
+    assert.deepEqual(idorStudentDash.json, { error: 'Forbidden' });
+    assert.ok(await latestDeniedLog(student1.id, student2.id), 'Student IDOR attempt must be audited');
+
+    const unlinkedParentDash = await apiCall('GET', `/api/portal/students/${student2.id}/dashboard`, { cookie: parent1.cookie });
+    assert.equal(unlinkedParentDash.status, 403);
+    assert.ok(await latestDeniedLog(parent1.id, student2.id), 'Unlinked parent access attempt must be audited');
+
+    const teacherDash = await apiCall('GET', `/api/portal/students/${student1.id}/dashboard`, { cookie: teacherA.cookie });
+    assert.equal(teacherDash.status, 403);
+    assert.ok(await latestDeniedLog(teacherA.id), 'Teacher role denial on portal dashboard must be audited');
+
+    // 4. Material downloads: authorized vs unauthorized + audit log
+    const enrolledDownload = await apiCall('GET', `/api/portal/materials/${matAId}/download`, { cookie: student1.cookie });
+    assert.equal(enrolledDownload.status, 200);
+    assert.match(enrolledDownload.text, /%PDF-1\.4/);
+
+    const linkedParentDownload = await apiCall('GET', `/api/portal/materials/${matAId}/download`, { cookie: parent1.cookie });
+    assert.equal(linkedParentDownload.status, 200);
+
+    const ownerTeacherDownload = await apiCall('GET', `/api/portal/materials/${matAId}/download`, { cookie: teacherA.cookie });
+    assert.equal(ownerTeacherDownload.status, 200);
+
+    const unenrolledDownload = await apiCall('GET', `/api/portal/materials/${matAId}/download`, { cookie: student2.cookie });
+    assert.equal(unenrolledDownload.status, 403);
+    assert.ok(await latestDeniedLog(student2.id, matAId), 'Unenrolled material download must be audited');
+
+    const unlinkedParentDownload = await apiCall('GET', `/api/portal/materials/${matAId}/download`, { cookie: parent2.cookie });
+    assert.equal(unlinkedParentDownload.status, 403);
+    assert.ok(await latestDeniedLog(parent2.id, matAId), 'Unlinked parent material download must be audited');
+
+    const otherTeacherDownload = await apiCall('GET', `/api/portal/materials/${matAId}/download`, { cookie: teacherB.cookie });
+    assert.equal(otherTeacherDownload.status, 403);
+    assert.ok(await latestDeniedLog(teacherB.id, matAId), 'Other teacher material download must be audited');
+
+    // 5. Teacher class & resource ownership
+    const ownStudents = await apiCall('GET', `/api/teacher/classes/${clsA}/students`, { cookie: teacherA.cookie });
+    assert.equal(ownStudents.status, 200);
+    assert.equal(ownStudents.json.length, 1);
+
+    const otherClassStudents = await apiCall('GET', `/api/teacher/classes/${clsA}/students`, { cookie: teacherB.cookie });
+    assert.equal(otherClassStudents.status, 403);
+    assert.ok(await latestDeniedLog(teacherB.id, clsA), 'Cross-teacher class read must be audited');
+
+    const studentOnTeacherRoute = await apiCall('GET', `/api/teacher/classes/${clsA}/students`, { cookie: student1.cookie });
+    assert.equal(studentOnTeacherRoute.status, 403);
+    assert.ok(await latestDeniedLog(student1.id), 'Student on teacher route must be audited');
+
+    // Cross-teacher material upload, edit, delete blocked & audited
+    const fd = new FormData();
+    fd.append('title', 'Sneaky Upload');
+    fd.append('file', new Blob(['%PDF-1.4\n%%EOF\n'], { type: 'application/pdf' }), 'sneaky.pdf');
+    const crossUpload = await apiCall('POST', `/api/teacher/classes/${clsA}/materials`, { cookie: teacherB.cookie, form: fd });
+    assert.equal(crossUpload.status, 403);
+
+    const crossMatPatch = await apiCall('PATCH', `/api/teacher/materials/${matAId}`, {
+      cookie: teacherB.cookie,
+      body: { title: 'Tampered Title' },
+    });
+    assert.equal(crossMatPatch.status, 403);
+    assert.ok(await latestDeniedLog(teacherB.id, matAId), 'Cross-teacher material edit must be audited');
+
+    const crossMatDelete = await apiCall('DELETE', `/api/teacher/materials/${matAId}`, { cookie: teacherB.cookie });
+    assert.equal(crossMatDelete.status, 403);
+    const matStillThere = await db.prepare('SELECT title FROM materials WHERE id = ?').get(matAId);
+    assert.equal(matStillThere.title, 'Class A Notes');
+
+    // Cross-teacher mark edit blocked & audited; owner teacher & admin allowed
+    const crossMarkPatch = await apiCall('PATCH', `/api/teacher/marks/${markAId}`, {
+      cookie: teacherB.cookie,
+      body: { score: 10 },
+    });
+    assert.equal(crossMarkPatch.status, 403);
+    assert.ok(await latestDeniedLog(teacherB.id, markAId), 'Cross-teacher mark edit must be audited');
+    assert.equal(Number((await db.prepare('SELECT score FROM marks WHERE id = ?').get(markAId)).score), 85);
+
+    const ownerMarkPatch = await apiCall('PATCH', `/api/teacher/marks/${markAId}`, {
+      cookie: teacherA.cookie,
+      body: { score: 90 },
+    });
+    assert.equal(ownerMarkPatch.status, 200);
+    assert.equal(Number((await db.prepare('SELECT score FROM marks WHERE id = ?').get(markAId)).score), 90);
+
+    // 6. Enrollment membership validation for attendance & marks batches (atomic reject + audit)
+    const unenrolledAttendance = await apiCall('POST', `/api/teacher/classes/${clsA}/attendance`, {
+      cookie: teacherA.cookie,
+      body: {
+        date: '2026-11-15',
+        records: [
+          { student_id: student1.id, status: 'present' },
+          { student_id: student2.id, status: 'present' },
+        ],
+      },
+    });
+    assert.equal(unenrolledAttendance.status, 403);
+    assert.ok(await latestDeniedLog(teacherA.id, clsA), 'Unenrolled attendance batch must be audited');
+    const attRows = await db.prepare('SELECT * FROM attendance WHERE class_id = ?').all(clsA);
+    assert.equal(attRows.length, 0);
+
+    const validAttendance = await apiCall('POST', `/api/teacher/classes/${clsA}/attendance`, {
+      cookie: teacherA.cookie,
+      body: {
+        date: '2026-11-15',
+        records: [{ student_id: student1.id, status: 'present' }],
+      },
+    });
+    assert.equal(validAttendance.status, 200);
+    assert.equal(validAttendance.json.saved, 1);
+
+    const unenrolledMarks = await apiCall('POST', `/api/teacher/classes/${clsA}/marks`, {
+      cookie: teacherA.cookie,
+      body: {
+        assessment: 'Quiz 1',
+        max_score: 50,
+        scores: [
+          { student_id: student1.id, score: 45 },
+          { student_id: student2.id, score: 40 },
+        ],
+      },
+    });
+    assert.equal(unenrolledMarks.status, 403);
+    const quizMarks = await db
+      .prepare('SELECT * FROM marks WHERE class_id = ? AND assessment = ?')
+      .all(clsA, 'Quiz 1');
+    assert.equal(quizMarks.length, 0);
+
+    const validMarks = await apiCall('POST', `/api/teacher/classes/${clsA}/marks`, {
+      cookie: teacherA.cookie,
+      body: {
+        assessment: 'Quiz 1',
+        max_score: 50,
+        scores: [{ student_id: student1.id, score: 45 }],
+      },
+    });
+    assert.equal(validMarks.status, 201);
+    assert.equal(validMarks.json.saved, 1);
+
+    // Owner teacher can edit their own material title
+    const ownerMatPatch = await apiCall('PATCH', `/api/teacher/materials/${matAId}`, {
+      cookie: teacherA.cookie,
+      body: { title: 'Class A Notes Revised' },
+    });
+    assert.equal(ownerMatPatch.status, 200);
+  } finally {
+    await srv.close();
+    for (const filePath of createdMaterialFiles) {
+      await fs.rm(filePath, { force: true });
+    }
+    for (const classId of createdClassIds) {
+      await db.prepare('DELETE FROM classes WHERE id = ?').run(classId);
+    }
+    for (const userId of createdUserIds) {
+      await db.prepare('DELETE FROM parent_links WHERE parent_id = ? OR student_id = ?').run(userId, userId);
+      await db.prepare('DELETE FROM audit_log WHERE user_id = ?').run(userId);
+      await db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+    }
+  }
+});
