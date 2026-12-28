@@ -7,7 +7,16 @@ import { audit } from '../middleware/audit.js';
 import { canAccessClass, canEditMark } from '../middleware/access.js';
 import { upload, validateUploadedFile } from '../middleware/upload.js';
 import { rateLimit } from '../middleware/rateLimit.js';
-import { clean, date as validateDate, missing, text } from '../middleware/validate.js';
+import {
+  attendanceStatus,
+  clean,
+  date as validateDate,
+  maxScoreRange,
+  missing,
+  parseStrictNumber,
+  scoreRange,
+  text,
+} from '../middleware/validate.js';
 import { config } from '../config.js';
 
 const r = Router();
@@ -69,7 +78,7 @@ r.post('/classes/:id/attendance', async (req, res) => {
   const records = req.body.records;
   // Baseline Member 2/4 demo: no check that each student_id belongs to this class.
   const dateError = validateDate(date);
-  if (dateError || !Array.isArray(records)) {
+  if (dateError || !Array.isArray(records) || records.length === 0) {
     return res.status(400).json({ error: dateError || 'date and records[] are required' });
   }
   const transaction = db.transaction(async (client) => {
@@ -80,7 +89,8 @@ r.post('/classes/:id/attendance', async (req, res) => {
        DO UPDATE SET status = excluded.status, marked_by = excluded.marked_by`
     );
     for (const rec of records) {
-      if (!['present', 'absent', 'late'].includes(rec.status)) throw new Error('Invalid status');
+      const statusErr = attendanceStatus(rec?.status);
+      if (statusErr) throw new Error(statusErr);
       await upsert.run(cls.id, Number(rec.student_id), date, rec.status, req.user.id);
     }
   });
@@ -173,26 +183,32 @@ r.post('/classes/:id/marks', async (req, res) => {
   if (!cls) return;
   // Baseline Member 2/4 demo: student_ids are not checked against class enrollment.
   const lacking = missing(req.body, ['assessment', 'max_score']);
-  if (lacking.length || !Array.isArray(req.body.scores)) {
+  if (lacking.length || !Array.isArray(req.body.scores) || req.body.scores.length === 0) {
     return res.status(400).json({ error: 'assessment, max_score and scores[] are required' });
   }
   const assessment = clean(req.body.assessment);
   const assessmentError = text(assessment, 'Assessment', { required: true, max: 100 });
   if (assessmentError) return res.status(400).json({ error: assessmentError });
-  const maxScore = Number(req.body.max_score);
-  if (!Number.isFinite(maxScore) || maxScore <= 0 || maxScore > 10000) return res.status(400).json({ error: 'max_score must be between 1 and 10000' });
+  const maxScoreErr = maxScoreRange(req.body.max_score);
+  if (maxScoreErr) return res.status(400).json({ error: maxScoreErr });
+  const maxScore = parseStrictNumber(req.body.max_score);
+  for (const s of req.body.scores) {
+    const scoreErr = scoreRange(s?.score, maxScore);
+    if (scoreErr) return res.status(400).json({ error: scoreErr });
+  }
   const transaction = db.transaction(async (client) => {
     const insert = client.prepare(
       'INSERT INTO marks (class_id, student_id, assessment, score, max_score, entered_by) VALUES (?, ?, ?, ?, ?, ?)'
     );
     for (const s of req.body.scores) {
-      if (!Number.isFinite(Number(s.score)) || Number(s.score) < 0 || Number(s.score) > maxScore) {
-        throw new Error('Each score must be between 0 and max_score');
-      }
-      await insert.run(cls.id, Number(s.student_id), assessment, Number(s.score), maxScore, req.user.id);
+      await insert.run(cls.id, Number(s.student_id), assessment, parseStrictNumber(s.score), maxScore, req.user.id);
     }
   });
-  await transaction;
+  try {
+    await transaction;
+  } catch {
+    return res.status(400).json({ error: 'Invalid marks batch; no records were saved' });
+  }
   await audit(req, 'teacher.marks_create', { classId: cls.id, assessment, count: req.body.scores.length });
   res.status(201).json({ saved: req.body.scores.length });
 });
@@ -201,9 +217,9 @@ r.patch('/marks/:markId', async (req, res) => {
   const mark = await db.prepare('SELECT * FROM marks WHERE id = ?').get(Number(req.params.markId));
   if (!mark) return res.status(404).json({ error: 'Mark not found' });
   if (!await canEditMark(req.user, mark)) return res.status(403).json({ error: 'Forbidden' });
-  const score = Number(req.body.score);
-  // Baseline Member 4 demo: no finite-number or 0-to-max_score bounds check.
-  if (!Number.isFinite(score)) return res.status(400).json({ error: 'score must be a number' });
+  const scoreErr = scoreRange(req.body.score, Number(mark.max_score));
+  if (scoreErr) return res.status(400).json({ error: scoreErr });
+  const score = parseStrictNumber(req.body.score);
   await db.prepare("UPDATE marks SET score = ?, entered_by = ?, updated_at = datetime('now') WHERE id = ?").run(
     score,
     req.user.id,
