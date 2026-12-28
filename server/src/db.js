@@ -171,4 +171,10 @@ BEGIN
   ALTER TABLE marks ADD CONSTRAINT marks_score_bounds CHECK (max_score >= 1 AND max_score <= 10000 AND score >= 0 AND score <= max_score);
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+CREATE TABLE IF NOT EXISTS login_attempts (
+  email TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+  locked_until TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `);

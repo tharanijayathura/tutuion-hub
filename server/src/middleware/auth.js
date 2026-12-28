@@ -7,7 +7,7 @@ export async function authenticate(req, res, next) {
   const token = req.cookies?.token;
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
   try {
-    const payload = jwt.verify(token, config.jwtSecret);
+    const payload = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
     const user = await db
       .prepare('SELECT id, name, email, role, status FROM users WHERE id = ?')
       .get(payload.sub);

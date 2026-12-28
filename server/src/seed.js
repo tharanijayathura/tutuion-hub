@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { db, pool } from './db.js';
 
-const tables = ['audit_log', 'marks', 'materials', 'fees', 'attendance', 'parent_links', 'enrollments', 'classes', 'users'];
+const tables = ['login_attempts', 'audit_log', 'marks', 'materials', 'fees', 'attendance', 'parent_links', 'enrollments', 'classes', 'users'];
 for (const table of tables) await db.prepare(`TRUNCATE ${table} RESTART IDENTITY CASCADE`).run();
 
 const addUser = db.prepare(
