@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { deflateRawSync } from 'node:zlib';
 import { validatePassword } from '../src/middleware/passwordPolicy.js';
 import { checkLockout, recordFailure, recordSuccess } from '../src/middleware/lockout.js';
+import { storeValidatedUpload, validateUploadedFile } from '../src/middleware/upload.js';
 import {
   attendanceStatus,
   date as validateDate,
@@ -392,4 +397,166 @@ test('R05: masks phone and NIC values while keeping only trailing digits', () =>
   assert.equal(maskNic('881234567V'), '******567V');
   assert.equal(maskNic('1234'), '****');
   assert.equal(maskNic(undefined), null);
+});
+
+// ---- R03 (M3 - Wijenayake): Secure File Upload & Storage ----
+const r03Pdf = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n');
+const r03Png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9ZkAAAAASUVORK5CYII=',
+  'base64'
+);
+const r03Jpeg = Buffer.from([
+  '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQ',
+  'ERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU',
+  'FBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QA',
+  'tRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3',
+  'ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLD',
+  'xMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QA',
+  'tREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2',
+  'Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6',
+  'wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD9U6KKKAP/2Q==',
+].join(''), 'base64');
+
+function r03Crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function r03Zip(entries) {
+  const files = [];
+  const directory = [];
+  let offset = 0;
+  for (const [filename, contents] of entries) {
+    const name = Buffer.from(filename);
+    const data = Buffer.from(contents);
+    const compressed = deflateRawSync(data);
+    const crc = r03Crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    files.push(local, name, compressed);
+    directory.push(central, name);
+    offset += local.length + name.length + compressed.length;
+  }
+  const directoryBytes = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directoryBytes.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...files, directoryBytes, end]);
+}
+
+function r03OfficeArchive(part, mediaType) {
+  return r03Zip([
+    ['[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+      + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+      + '<Override PartName="/' + part + '" ContentType="' + mediaType + '.main+xml"/></Types>'],
+    ['_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"'
+      + ' Target="' + part + '"/></Relationships>'],
+    [part, '<document/>'],
+  ]);
+}
+
+async function r03UploadFixture(t) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'tuitionhub-r03-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const pending = path.join(directory, '.pending');
+  await fs.mkdir(pending);
+  return {
+    directory,
+    pending,
+    async stage(originalname, bytes) {
+      const filename = crypto.randomUUID() + path.extname(originalname).toLowerCase();
+      const filePath = path.join(pending, filename);
+      await fs.writeFile(filePath, bytes);
+      return { originalname, filename, path: filePath, mimetype: 'application/octet-stream' };
+    },
+  };
+}
+
+test('R03: verifies supported document and image content and derives the stored MIME type', async (t) => {
+  const fixture = await r03UploadFixture(t);
+  const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const pptxMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  const cases = [
+    ['notes.PDF', r03Pdf, 'application/pdf'],
+    ['diagram.PNG', r03Png, 'image/png'],
+    ['photo.jpg', r03Jpeg, 'image/jpeg'],
+    ['photo.JPEG', r03Jpeg, 'image/jpeg'],
+    ['notes.docx', r03OfficeArchive('word/document.xml', docxMime), docxMime],
+    ['slides.pptx', r03OfficeArchive('ppt/presentation.xml', pptxMime), pptxMime],
+  ];
+  for (const [filename, bytes, mime] of cases) {
+    const file = await fixture.stage(filename, bytes);
+    assert.equal(await validateUploadedFile(file), mime, filename);
+  }
+});
+
+test('R03: rejects unsupported extensions, mismatched bytes, truncated images, and generic ZIPs', async (t) => {
+  const fixture = await r03UploadFixture(t);
+  const unsupported = await fixture.stage('notes.pdf.exe', r03Pdf);
+  await assert.rejects(validateUploadedFile(unsupported), { status: 400, message: /Unsupported file type/ });
+  const docxMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const cases = [
+    ['fake.pdf', Buffer.from('%PDF-1.4\nplain text')],
+    ['fake.png', r03Pdf],
+    ['empty.pdf', Buffer.alloc(0)],
+    ['partial.png', r03Png.subarray(0, 33)],
+    ['partial.jpeg', r03Jpeg.subarray(0, -2)],
+    ['generic.docx', r03Zip([['[Content_Types].xml', '<Types/>'], ['word/readme.txt', 'notes']])],
+    ['mislabeled.pptx', r03OfficeArchive('word/document.xml', docxMime)],
+    ['wrong-type.docx', r03OfficeArchive('word/document.xml', 'text/plain')],
+  ];
+  for (const [filename, bytes] of cases) {
+    const file = await fixture.stage(filename, bytes);
+    await assert.rejects(validateUploadedFile(file), { status: 400, message: /does not match/ }, filename);
+  }
+});
+
+test('R03: removes rejected and rolled-back files and keeps successfully stored uploads', async (t) => {
+  const { directory, pending, stage } = await r03UploadFixture(t);
+  const rejected = await stage('wrong.pdf', r03Png);
+  await assert.rejects(
+    storeValidatedUpload(rejected, directory, () => assert.fail('Unexpected metadata write')),
+    { status: 400 }
+  );
+
+  const rolledBack = await stage('rollback.pdf', r03Pdf);
+  const failure = new Error('metadata insert failed');
+  await assert.rejects(storeValidatedUpload(rolledBack, directory, () => { throw failure; }), failure);
+  assert.deepEqual(await fs.readdir(directory), ['.pending']);
+  assert.deepEqual(await fs.readdir(pending), []);
+
+  const saved = await stage('notes.pdf', r03Pdf);
+  const result = await storeValidatedUpload(saved, directory, (mime) => {
+    assert.equal(mime, 'application/pdf');
+    return 42;
+  });
+  assert.equal(result, 42);
+  assert.deepEqual(await fs.readFile(path.join(directory, saved.filename)), r03Pdf);
+  assert.deepEqual(await fs.readdir(pending), []);
 });
