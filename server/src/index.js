@@ -2,6 +2,7 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { config } from './config.js';
 import './db.js';
 import authRoutes from './routes/auth.js';
@@ -15,20 +16,25 @@ import {
   setRateLimitViolationHandler,
 } from './middleware/rateLimit.js';
 
-const app = express();
-// R06: Do not blindly trust forwarded IPs; configure via TRUST_PROXY (e.g. 1 behind Render/Nginx).
-app.set('trust proxy', resolveTrustProxy(process.env.TRUST_PROXY));
-app.disable('x-powered-by');
-app.use((req, res, next) => {
+export const CONTENT_SECURITY_POLICY =
+  "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'";
+
+export function securityHeaders(req, res, next) {
   res.set({
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'",
+    'Content-Security-Policy': CONTENT_SECURITY_POLICY,
   });
   next();
-});
+}
+
+export const app = express();
+// R06: Do not blindly trust forwarded IPs; configure via TRUST_PROXY (e.g. 1 behind Render/Nginx).
+app.set('trust proxy', resolveTrustProxy(process.env.TRUST_PROXY));
+app.disable('x-powered-by');
+app.use(securityHeaders);
 
 setRateLimitViolationHandler((req, details) => audit(req, 'security.rate_limit_exceeded', details));
 
@@ -57,10 +63,16 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: status === 500 ? 'Server error' : err.message });
 });
 
-const server = app.listen(config.port, () => {
-  console.log(`TuitionHub API running on http://localhost:${config.port}`);
-});
-// R06: Bound request/header timeouts to protect against slow-request resource exhaustion.
-server.requestTimeout = 30_000;
-server.headersTimeout = 15_000;
-server.keepAliveTimeout = 5_000;
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
+
+if (isEntrypoint) {
+  const server = app.listen(config.port, () => {
+    console.log(`TuitionHub API running on http://localhost:${config.port}`);
+  });
+  // R06: Bound request/header timeouts to protect against slow-request resource exhaustion.
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 15_000;
+  server.keepAliveTimeout = 5_000;
+}

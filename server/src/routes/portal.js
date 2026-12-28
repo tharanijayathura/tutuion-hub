@@ -5,7 +5,7 @@ import { db } from '../db.js';
 import { config } from '../config.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { audit } from '../middleware/audit.js';
-import { canAccessClass, canViewStudent } from '../middleware/access.js';
+import { canAccessClass, canViewStudent, denyAccess, parsePositiveId } from '../middleware/access.js';
 
 const r = Router();
 r.use(authenticate);
@@ -25,9 +25,16 @@ r.get('/children', requireRole('student', 'parent'), async (req, res) => {
   );
 });
 
-r.get('/students/:id/dashboard', async (req, res) => {
-  const id = Number(req.params.id);
-  if (!await canViewStudent(req.user, id)) return res.status(403).json({ error: 'Forbidden' });
+r.get('/students/:id/dashboard', requireRole('student', 'parent', 'admin'), async (req, res) => {
+  const id = parsePositiveId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid student ID' });
+  if (!await canViewStudent(req.user, id)) {
+    return denyAccess(req, res, {
+      resource: 'student_dashboard',
+      resourceId: id,
+      reason: 'not_student_or_linked_parent',
+    });
+  }
 
   const student = await db.prepare("SELECT id, name, email FROM users WHERE id = ? AND role = 'student'").get(id);
   if (!student) return res.status(404).json({ error: 'Student not found' });
@@ -74,10 +81,19 @@ r.get('/students/:id/dashboard', async (req, res) => {
   res.json({ student, classes, attendance, marks, fees, materials });
 });
 
-r.get('/materials/:id/download', async (req, res) => {
-  const mat = await db.prepare('SELECT * FROM materials WHERE id = ?').get(Number(req.params.id));
+r.get('/materials/:id/download', requireRole('teacher', 'student', 'parent', 'admin'), async (req, res) => {
+  const id = parsePositiveId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid material ID' });
+  const mat = await db.prepare('SELECT * FROM materials WHERE id = ?').get(id);
   if (!mat) return res.status(404).json({ error: 'Not found' });
-  if (!await canAccessClass(req.user, mat.class_id)) return res.status(403).json({ error: 'Forbidden' });
+  if (!await canAccessClass(req.user, mat.class_id)) {
+    return denyAccess(req, res, {
+      resource: 'material',
+      resourceId: mat.id,
+      classId: mat.class_id,
+      reason: 'class_access_denied',
+    });
+  }
   await audit(req, 'material.download', { materialId: mat.id });
   const filePath = path.resolve(config.uploadDir, mat.stored_name);
   if (!filePath.startsWith(path.resolve(config.uploadDir) + path.sep) || !fs.existsSync(filePath)) {

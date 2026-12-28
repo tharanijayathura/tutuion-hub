@@ -4,7 +4,13 @@ import path from 'path';
 import { db } from '../db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { audit } from '../middleware/audit.js';
-import { canAccessClass, canEditMark } from '../middleware/access.js';
+import {
+  canAccessClass,
+  canEditMark,
+  denyAccess,
+  findUnenrolledStudentIds,
+  parsePositiveId,
+} from '../middleware/access.js';
 import { storeValidatedUpload, upload } from '../middleware/upload.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import {
@@ -24,13 +30,22 @@ r.use(authenticate, requireRole('teacher', 'admin'));
 
 // Loads the class and verifies that the current user can access it.
 async function loadClass(req, res) {
-  const cls = await db.prepare('SELECT * FROM classes WHERE id = ?').get(Number(req.params.id));
+  const classId = parsePositiveId(req.params.id);
+  if (!classId) {
+    res.status(400).json({ error: 'Invalid class ID' });
+    return null;
+  }
+  const cls = await db.prepare('SELECT * FROM classes WHERE id = ?').get(classId);
   if (!cls) {
     res.status(404).json({ error: 'Class not found' });
     return null;
   }
   if (!await canAccessClass(req.user, cls.id)) {
-    res.status(403).json({ error: 'Forbidden' });
+    await denyAccess(req, res, {
+      resource: 'class',
+      resourceId: cls.id,
+      reason: 'class_access_denied',
+    });
     return null;
   }
   return cls;
@@ -71,15 +86,41 @@ r.get('/classes/:id/attendance', async (req, res) => {
   );
 });
 
-r.post('/classes/:id/attendance', async (req, res) => {
+r.post('/classes/:id/attendance', async (req, res, next) => {
   const cls = await loadClass(req, res);
   if (!cls) return;
   const date = clean(req.body.date);
   const records = req.body.records;
-  // Baseline Member 2/4 demo: no check that each student_id belongs to this class.
   const dateError = validateDate(date);
   if (dateError || !Array.isArray(records) || records.length === 0) {
     return res.status(400).json({ error: dateError || 'date and records[] are required' });
+  }
+  const parsedRecords = [];
+  for (const rec of records) {
+    const studentId = parsePositiveId(rec?.student_id);
+    if (!studentId) {
+      return res.status(400).json({ error: 'Valid student_id is required for each attendance record' });
+    }
+    const statusErr = attendanceStatus(rec?.status);
+    if (statusErr) {
+      return res.status(400).json({ error: statusErr });
+    }
+    parsedRecords.push({ studentId, status: rec.status });
+  }
+  const unenrolled = await findUnenrolledStudentIds(
+    cls.id,
+    parsedRecords.map((rec) => rec.studentId)
+  );
+  if (!unenrolled) {
+    return res.status(400).json({ error: 'Valid student_id is required for each attendance record' });
+  }
+  if (unenrolled.length > 0) {
+    return denyAccess(req, res, {
+      resource: 'class_enrollment',
+      resourceId: cls.id,
+      studentIds: unenrolled,
+      reason: 'student_not_enrolled',
+    });
   }
   const transaction = db.transaction(async (client) => {
     const upsert = client.prepare(
@@ -88,19 +129,17 @@ r.post('/classes/:id/attendance', async (req, res) => {
        ON CONFLICT (class_id, student_id, date)
        DO UPDATE SET status = excluded.status, marked_by = excluded.marked_by`
     );
-    for (const rec of records) {
-      const statusErr = attendanceStatus(rec?.status);
-      if (statusErr) throw new Error(statusErr);
-      await upsert.run(cls.id, Number(rec.student_id), date, rec.status, req.user.id);
+    for (const rec of parsedRecords) {
+      await upsert.run(cls.id, rec.studentId, date, rec.status, req.user.id);
     }
   });
   try {
     await transaction;
   } catch (e) {
-    return res.status(400).json({ error: e.message });
+    return next(e);
   }
-  await audit(req, 'teacher.attendance', { classId: cls.id, date, count: records.length });
-  res.json({ saved: records.length });
+  await audit(req, 'teacher.attendance', { classId: cls.id, date, count: parsedRecords.length });
+  res.json({ saved: parsedRecords.length });
 });
 
 // ---- Materials ----------------------------------------------------
@@ -119,7 +158,11 @@ async function authorizeMaterialUpload(req, res, next) {
     const cls = await loadClass(req, res);
     if (!cls) return;
     if (req.user.role !== 'admin' && cls.teacher_id !== req.user.id) {
-      return res.status(403).json({ error: 'Forbidden' });
+      return denyAccess(req, res, {
+        resource: 'class_material_upload',
+        resourceId: cls.id,
+        reason: 'not_class_teacher',
+      });
     }
     res.locals.uploadClassId = cls.id;
     next();
@@ -164,9 +207,18 @@ r.post(
 );
 
 r.patch('/materials/:materialId', async (req, res) => {
-  const material = await db.prepare('SELECT * FROM materials WHERE id = ?').get(Number(req.params.materialId));
+  const materialId = parsePositiveId(req.params.materialId);
+  if (!materialId) return res.status(400).json({ error: 'Invalid material ID' });
+  const material = await db.prepare('SELECT * FROM materials WHERE id = ?').get(materialId);
   if (!material) return res.status(404).json({ error: 'Material not found' });
-  if (!await canAccessClass(req.user, material.class_id)) return res.status(403).json({ error: 'Forbidden' });
+  if (!await canAccessClass(req.user, material.class_id)) {
+    return denyAccess(req, res, {
+      resource: 'material',
+      resourceId: material.id,
+      classId: material.class_id,
+      reason: 'material_edit_denied',
+    });
+  }
   const title = clean(req.body.title);
   const titleError = text(title, 'Title', { required: true, max: 150 });
   if (titleError) return res.status(400).json({ error: titleError });
@@ -176,9 +228,18 @@ r.patch('/materials/:materialId', async (req, res) => {
 });
 
 r.delete('/materials/:materialId', async (req, res) => {
-  const material = await db.prepare('SELECT * FROM materials WHERE id = ?').get(Number(req.params.materialId));
+  const materialId = parsePositiveId(req.params.materialId);
+  if (!materialId) return res.status(400).json({ error: 'Invalid material ID' });
+  const material = await db.prepare('SELECT * FROM materials WHERE id = ?').get(materialId);
   if (!material) return res.status(404).json({ error: 'Material not found' });
-  if (!await canAccessClass(req.user, material.class_id)) return res.status(403).json({ error: 'Forbidden' });
+  if (!await canAccessClass(req.user, material.class_id)) {
+    return denyAccess(req, res, {
+      resource: 'material',
+      resourceId: material.id,
+      classId: material.class_id,
+      reason: 'material_delete_denied',
+    });
+  }
   await db.prepare('DELETE FROM materials WHERE id = ?').run(material.id);
   const filePath = path.resolve(config.uploadDir, material.stored_name);
   if (filePath.startsWith(path.resolve(config.uploadDir) + path.sep)) {
@@ -210,7 +271,6 @@ r.get('/classes/:id/marks', async (req, res) => {
 r.post('/classes/:id/marks', async (req, res) => {
   const cls = await loadClass(req, res);
   if (!cls) return;
-  // Baseline Member 2/4 demo: student_ids are not checked against class enrollment.
   const lacking = missing(req.body, ['assessment', 'max_score']);
   if (lacking.length || !Array.isArray(req.body.scores) || req.body.scores.length === 0) {
     return res.status(400).json({ error: 'assessment, max_score and scores[] are required' });
@@ -221,16 +281,37 @@ r.post('/classes/:id/marks', async (req, res) => {
   const maxScoreErr = maxScoreRange(req.body.max_score);
   if (maxScoreErr) return res.status(400).json({ error: maxScoreErr });
   const maxScore = parseStrictNumber(req.body.max_score);
+  const parsedScores = [];
   for (const s of req.body.scores) {
+    const studentId = parsePositiveId(s?.student_id);
+    if (!studentId) {
+      return res.status(400).json({ error: 'Valid student_id is required for each mark entry' });
+    }
     const scoreErr = scoreRange(s?.score, maxScore);
     if (scoreErr) return res.status(400).json({ error: scoreErr });
+    parsedScores.push({ studentId, score: parseStrictNumber(s.score) });
+  }
+  const unenrolled = await findUnenrolledStudentIds(
+    cls.id,
+    parsedScores.map((s) => s.studentId)
+  );
+  if (!unenrolled) {
+    return res.status(400).json({ error: 'Valid student_id is required for each mark entry' });
+  }
+  if (unenrolled.length > 0) {
+    return denyAccess(req, res, {
+      resource: 'class_enrollment',
+      resourceId: cls.id,
+      studentIds: unenrolled,
+      reason: 'student_not_enrolled',
+    });
   }
   const transaction = db.transaction(async (client) => {
     const insert = client.prepare(
       'INSERT INTO marks (class_id, student_id, assessment, score, max_score, entered_by) VALUES (?, ?, ?, ?, ?, ?)'
     );
-    for (const s of req.body.scores) {
-      await insert.run(cls.id, Number(s.student_id), assessment, parseStrictNumber(s.score), maxScore, req.user.id);
+    for (const s of parsedScores) {
+      await insert.run(cls.id, s.studentId, assessment, s.score, maxScore, req.user.id);
     }
   });
   try {
@@ -238,14 +319,23 @@ r.post('/classes/:id/marks', async (req, res) => {
   } catch {
     return res.status(400).json({ error: 'Invalid marks batch; no records were saved' });
   }
-  await audit(req, 'teacher.marks_create', { classId: cls.id, assessment, count: req.body.scores.length });
-  res.status(201).json({ saved: req.body.scores.length });
+  await audit(req, 'teacher.marks_create', { classId: cls.id, assessment, count: parsedScores.length });
+  res.status(201).json({ saved: parsedScores.length });
 });
 
 r.patch('/marks/:markId', async (req, res) => {
-  const mark = await db.prepare('SELECT * FROM marks WHERE id = ?').get(Number(req.params.markId));
+  const markId = parsePositiveId(req.params.markId);
+  if (!markId) return res.status(400).json({ error: 'Invalid mark ID' });
+  const mark = await db.prepare('SELECT * FROM marks WHERE id = ?').get(markId);
   if (!mark) return res.status(404).json({ error: 'Mark not found' });
-  if (!await canEditMark(req.user, mark)) return res.status(403).json({ error: 'Forbidden' });
+  if (!await canEditMark(req.user, mark)) {
+    return denyAccess(req, res, {
+      resource: 'mark',
+      resourceId: mark.id,
+      classId: mark.class_id,
+      reason: 'mark_edit_denied',
+    });
+  }
   const scoreErr = scoreRange(req.body.score, Number(mark.max_score));
   if (scoreErr) return res.status(400).json({ error: scoreErr });
   const score = parseStrictNumber(req.body.score);
